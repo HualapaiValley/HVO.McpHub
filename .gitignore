@@ -424,3 +424,22 @@ FodyWeavers.xsd
 
 # Official VS Code C# Dev Kit Extension exclusion
 #*.lscache
+
+# HVO MCP Hub local data and secrets
+.env
+.env.*
+.env-handoff/
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+secrets/
+secrets.json
+secrets.yml
+secrets.yaml
+appsettings.Local.json
+appsettings.*.Local.json
+*.pem
+*.key
