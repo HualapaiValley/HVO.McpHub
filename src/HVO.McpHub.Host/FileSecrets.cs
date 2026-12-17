@@ -95,10 +95,7 @@ internal sealed class FileSecretSource(string directory, IReadOnlyDictionary<str
         private static string ReadFile(FileSystemInfo file)
         {
             RejectLink(file);
-            var isRegular = OperatingSystem.IsLinux() ? LinuxFileType.IsRegular(file.FullName)
-                : OperatingSystem.IsWindows() && file.Exists &&
-                    (file.Attributes & (FileAttributes.Directory | FileAttributes.Device | FileAttributes.ReparsePoint)) == 0;
-            if (!isRegular)
+            if (!SecretFileType.IsRegular(file))
             {
                 throw new InvalidOperationException("A file secret must be a readable regular file.");
             }
@@ -116,20 +113,27 @@ internal sealed class FileSecretSource(string directory, IReadOnlyDictionary<str
     }
 }
 
-internal static class LinuxFileType
+internal static class SecretFileType
 {
-    private const int CurrentDirectory = -100; // AT_FDCWD
-    private const int NoFollow = 0x100; // AT_SYMLINK_NOFOLLOW
-    private const uint FileType = 1; // STATX_TYPE
-    private const ushort TypeMask = 0xf000; // S_IFMT
-    private const ushort Regular = 0x8000; // S_IFREG
+    private const int TypeMask = 0xf000; // S_IFMT
+    private const int Regular = 0x8000; // S_IFREG
 
-    public static bool IsRegular(string path)
+    public static bool IsRegular(FileSystemInfo file)
     {
+        if (OperatingSystem.IsWindows())
+        {
+            return file.Exists &&
+                (file.Attributes & (FileAttributes.Directory | FileAttributes.Device | FileAttributes.ReparsePoint)) == 0;
+        }
+
+        if (!OperatingSystem.IsLinux() && !OperatingSystem.IsMacOS())
+        {
+            return false;
+        }
+
         try
         {
-            return Statx(CurrentDirectory, path, NoFollow, FileType, out var result) == 0 &&
-                (result.Mask & FileType) != 0 && (result.Mode & TypeMask) == Regular;
+            return LStat(file.FullName, out var status) == 0 && (status.Mode & TypeMask) == Regular;
         }
         catch (Exception exception) when (exception is EntryPointNotFoundException or DllNotFoundException)
         {
@@ -137,14 +141,14 @@ internal static class LinuxFileType
         }
     }
 
-    // The Linux statx ABI fixes the size and offsets independently of the architecture.
-    [StructLayout(LayoutKind.Explicit, Size = 256)]
-    private struct StatxResult
+    // The .NET 10 runtime shim used by System.IO normalizes lstat across Unix ABIs.
+    // Match its FileStatus buffer from System.Native/pal_io.h, including padding.
+    [StructLayout(LayoutKind.Explicit, Size = 120)]
+    private struct UnixFileStatus
     {
-        [FieldOffset(0)] public uint Mask;
-        [FieldOffset(28)] public ushort Mode;
+        [FieldOffset(4)] public int Mode;
     }
 
-    [DllImport("libc", EntryPoint = "statx", CharSet = CharSet.Ansi)]
-    private static extern int Statx(int directory, string path, int flags, uint mask, out StatxResult result);
+    [DllImport("System.Native", EntryPoint = "SystemNative_LStat")]
+    private static extern int LStat([MarshalAs(UnmanagedType.LPUTF8Str)] string path, out UnixFileStatus status);
 }

@@ -1,5 +1,6 @@
 using System.Collections;
 using System.Net.Sockets;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using HVO.McpHub.Host;
 using Microsoft.Extensions.Configuration;
@@ -17,6 +18,17 @@ public sealed class FileSecretTests : IDisposable
         var missing = Path.Combine(_parent.FullName, "missing");
         var configuration = Load(missing);
         Assert.Null(configuration["Diagnostics:ApiKey"]);
+    }
+
+    [Fact]
+    public void ClassifiesAnEmptyRegularFileByType()
+    {
+        var path = Path.Combine(_parent.FullName, "secret-é");
+        File.WriteAllText(path, "");
+
+        Assert.True(SecretFileType.IsRegular(new FileInfo(path)));
+        Assert.False(SecretFileType.IsRegular(new FileInfo(Path.Combine(_parent.FullName, "missing"))));
+        Assert.False(SecretFileType.IsRegular(_parent));
     }
 
     [Fact]
@@ -55,8 +67,9 @@ public sealed class FileSecretTests : IDisposable
         var root = _parent.CreateSubdirectory("secrets");
         var outside = Path.Combine(_parent.FullName, "outside");
         File.WriteAllText(outside, "");
-        File.CreateSymbolicLink(Path.Combine(root.FullName, "Diagnostics__ApiKey"), outside);
+        var link = File.CreateSymbolicLink(Path.Combine(root.FullName, "Diagnostics__ApiKey"), outside);
 
+        Assert.False(SecretFileType.IsRegular(link));
         Assert.Throws<InvalidOperationException>(() => Load(root.FullName));
     }
 
@@ -109,10 +122,30 @@ public sealed class FileSecretTests : IDisposable
         }
 
         using var socket = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
-        socket.Bind(new UnixDomainSocketEndPoint(Path.Combine(_parent.FullName, "Diagnostics__ApiKey")));
+        var socketPath = Path.Combine(_parent.FullName, "Diagnostics__ApiKey");
+        socket.Bind(new UnixDomainSocketEndPoint(socketPath));
+
+        Assert.False(SecretFileType.IsRegular(new FileInfo(socketPath)));
         var error = Assert.Throws<InvalidOperationException>(() => Load(_parent.FullName));
         Assert.Contains("regular file", error.Message);
     }
+
+    [Fact]
+    public void UnixFifosAndDeviceFilesAreNotRegularSecretFiles()
+    {
+        if (!OperatingSystem.IsLinux() && !OperatingSystem.IsMacOS())
+        {
+            return;
+        }
+
+        var path = Path.Combine(_parent.FullName, "fifo");
+        Assert.Equal(0, MakeFifo(path, (uint)(UnixFileMode.UserRead | UnixFileMode.UserWrite)));
+        Assert.False(SecretFileType.IsRegular(new FileInfo(path)));
+        Assert.False(SecretFileType.IsRegular(new FileInfo("/dev/null")));
+    }
+
+    [DllImport("System.Native", EntryPoint = "SystemNative_MkFifo")]
+    private static extern int MakeFifo([MarshalAs(UnmanagedType.LPUTF8Str)] string path, uint mode);
 
     private static IConfiguration Load(string root, string? path = null)
     {
