@@ -1,6 +1,6 @@
 using System.Globalization;
 using System.Net;
-using System.Net.Http.Json;
+using System.Net.Http.Headers;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -410,10 +410,12 @@ internal sealed class BlueIrisCameraClient(IHttpClientFactory clients, IOptions<
     private async Task<BlueIrisEnvelope> PostJsonAsync(
         HttpClient client, object command, CancellationToken cancellationToken, bool imageLookup = false)
     {
+        // Blue Iris's HTTP/1.0 server requires a Content-Length for JSON commands.
         using var request = new HttpRequestMessage(HttpMethod.Post, new Uri(_baseUri!, "json"))
         {
-            Content = JsonContent.Create(command)
+            Content = new ByteArrayContent(JsonSerializer.SerializeToUtf8Bytes(command, Json))
         };
+        request.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
         using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
         if (imageLookup && response.StatusCode == HttpStatusCode.NotFound)
         {

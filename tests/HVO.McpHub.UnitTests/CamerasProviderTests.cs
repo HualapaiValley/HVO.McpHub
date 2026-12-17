@@ -126,6 +126,31 @@ public sealed class CamerasProviderTests
     }
 
     [Fact]
+    public async Task JsonCommandsSendContentLengthForTheUtf8Body()
+    {
+        var commands = new List<string>();
+        using var iris = new IrisFixture(EnabledOptions(), SyntheticValue(), SyntheticValue(), (_, json) =>
+        {
+            var command = json.GetProperty("cmd").GetString()!;
+            commands.Add(command);
+            return command == "clipstats"
+                ? JsonResponse("""{"result":"success","data":{"camera":"private_cam"}}""")
+                : JsonResponse("""{"result":"success","data":[]}""");
+        });
+        await using (var client = iris.CreateClient())
+        {
+            Assert.Empty(await client.ListAsync(default));
+            Assert.Empty(await client.GetAlertsAsync(null, null, null, null, "café", null, default));
+            await ExpectError("not_found", () => client.GetAlertImageAsync("@123.jpg", false, null, null, default));
+        }
+
+        Assert.Equal(new[] { "camlist", "alertlist", "clipstats" }, commands);
+        Assert.Equal(1, iris.Challenges);
+        Assert.Equal(1, iris.Authentications);
+        Assert.Equal(1, iris.Logouts);
+    }
+
+    [Fact]
     public async Task ConcurrentCallsShareOneMd5HandshakeAndLogoutOnDisposal()
     {
         var options = EnabledOptions();
@@ -748,8 +773,15 @@ public sealed class CamerasProviderTests
             }
 
             Assert.Equal("/json", request.RequestUri!.AbsolutePath);
-            await using var body = await request.Content!.ReadAsStreamAsync(cancellationToken);
-            var json = await JsonSerializer.DeserializeAsync<JsonElement>(body, cancellationToken: cancellationToken);
+            Assert.Equal(HttpMethod.Post, request.Method);
+            var content = request.Content!;
+            // Capture the length before reading the content can buffer it.
+            var contentLength = content.Headers.ContentLength;
+            var body = await content.ReadAsByteArrayAsync(cancellationToken);
+            Assert.Equal(body.LongLength, contentLength);
+            Assert.Equal("application/json", content.Headers.ContentType?.ToString());
+            Assert.False(request.Headers.TransferEncodingChunked is true);
+            var json = JsonSerializer.Deserialize<JsonElement>(body);
             switch (json.GetProperty("cmd").GetString())
             {
                 case "login" when !json.TryGetProperty("response", out _):
