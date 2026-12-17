@@ -6,7 +6,7 @@ from dataclasses import dataclass
 import hashlib
 from html.parser import HTMLParser
 from http.client import HTTPException
-from http.cookiejar import CookieJar
+from http.cookiejar import CookieJar, DefaultCookiePolicy
 import json
 import os
 from pathlib import Path
@@ -77,8 +77,15 @@ class CaptureRedirects(HTTPRedirectHandler):
         return None
 
 
+class LoopbackCookiePolicy(DefaultCookiePolicy):
+    def return_ok(self, cookie, request):
+        return urlsplit(request.full_url).hostname == "127.0.0.1" and super().return_ok(cookie, request)
+
+
 def browser():
-    return build_opener(ProxyHandler({}), HTTPCookieProcessor(CookieJar()), CaptureRedirects())
+    # Model browser handling of Secure cookies on the rehearsal's HTTP loopback origin.
+    policy = LoopbackCookiePolicy(allowed_domains=("127.0.0.1",), secure_protocols=("http", "https"))
+    return build_opener(ProxyHandler({}), HTTPCookieProcessor(CookieJar(policy)), CaptureRedirects())
 
 
 class LoginForm(HTMLParser):
