@@ -34,8 +34,26 @@ internal static class FileSecrets
             }
         }
 
+        foreach (var stem in files.Keys)
+        {
+            if (!string.IsNullOrEmpty(configuration[ConfigKey(stem)]))
+            {
+                throw new InvalidOperationException("Configure either an inline secret or a file selector for each credential.");
+            }
+        }
+
         ((IConfigurationBuilder)configuration).Add(
             new FileSecretSource(configuration["Secrets:Directory"] ?? "/run/secrets", files));
+    }
+
+    internal static string ConfigKey(string name)
+    {
+        if (name.Contains(':') || name.Split("__").Any(string.IsNullOrWhiteSpace))
+        {
+            throw new InvalidOperationException("A file secret has an invalid configuration key.");
+        }
+
+        return name.Replace("__", ConfigurationPath.KeyDelimiter, StringComparison.Ordinal);
     }
 }
 
@@ -61,7 +79,7 @@ internal sealed class FileSecretSource(string directory, IReadOnlyDictionary<str
                 {
                     foreach (var entry in root.EnumerateFileSystemInfos())
                     {
-                        if (!values.TryAdd(ConfigKey(entry.Name), ReadFile(entry)))
+                        if (!values.TryAdd(FileSecrets.ConfigKey(entry.Name), ReadFile(entry)))
                         {
                             throw new InvalidOperationException("The secrets directory contains duplicate configuration keys.");
                         }
@@ -75,7 +93,7 @@ internal sealed class FileSecretSource(string directory, IReadOnlyDictionary<str
                 var overrides = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 foreach (var (name, path) in files)
                 {
-                    var key = ConfigKey(name);
+                    var key = FileSecrets.ConfigKey(name);
                     if (!overrides.Add(key))
                     {
                         throw new InvalidOperationException("File secret overrides contain duplicate configuration keys.");
@@ -100,16 +118,6 @@ internal sealed class FileSecretSource(string directory, IReadOnlyDictionary<str
                 // File exceptions can include filenames and directory layout.
                 throw new InvalidOperationException("The file secret configuration could not be read.");
             }
-        }
-
-        private static string ConfigKey(string name)
-        {
-            if (name.Contains(':') || name.Split("__").Any(string.IsNullOrWhiteSpace))
-            {
-                throw new InvalidOperationException("A file secret has an invalid configuration key.");
-            }
-
-            return name.Replace("__", ConfigurationPath.KeyDelimiter, StringComparison.Ordinal);
         }
 
         private static string ReadFile(FileSystemInfo file)

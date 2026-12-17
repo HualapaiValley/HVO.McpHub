@@ -208,6 +208,75 @@ public sealed class CamerasProviderTests
         Assert.Equal(0, iris.Logouts);
     }
 
+    [Fact]
+    public async Task CanceledCredentialSubmissionAppliesCooldownToQueuedCaller()
+    {
+        using var caller = new CancellationTokenSource();
+        var submitted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var iris = new IrisFixture(EnabledOptions(), SyntheticValue(), SyntheticValue(),
+            (_, _) => JsonResponse("""{"result":"success","data":[]}"""))
+        {
+            AuthenticationResponse = async token =>
+            {
+                submitted.SetResult();
+                await Task.Delay(Timeout.InfiniteTimeSpan, token);
+                throw new InvalidOperationException("The fixture submission should have been canceled.");
+            }
+        };
+        var clock = new TestClock();
+        await using var client = iris.CreateClient(clock);
+        var canceled = client.ListAsync(caller.Token);
+        await submitted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var queued = client.ListAsync(default);
+
+        caller.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => canceled);
+        await ExpectError("upstream_rejected", () => queued);
+        Assert.Equal(1, iris.Authentications);
+        Assert.Equal(1, iris.Challenges);
+
+        clock.Advance(TimeSpan.FromSeconds(30));
+        iris.AuthenticationResponse = null;
+        Assert.Empty(await client.ListAsync(default));
+        Assert.Equal(2, iris.Authentications);
+    }
+
+    [Theory]
+    [InlineData("timeout", "upstream_unavailable")]
+    [InlineData("transport", "upstream_unavailable")]
+    [InlineData("status", "upstream_unavailable")]
+    [InlineData("json", "upstream_invalid_response")]
+    [InlineData("media", "upstream_invalid_response")]
+    public async Task IndeterminateCredentialSubmissionPreservesErrorAndAppliesCooldown(string detail, string code)
+    {
+        var options = EnabledOptions();
+        options.TimeoutSeconds = 1;
+        using var iris = new IrisFixture(options, SyntheticValue(), SyntheticValue(),
+            (_, _) => throw new InvalidOperationException("An indeterminate login must never reach the operation."))
+        {
+            AuthenticationResponse = async token =>
+            {
+                if (detail == "timeout")
+                {
+                    await Task.Delay(Timeout.InfiniteTimeSpan, token);
+                }
+
+                return detail switch
+                {
+                    "transport" => throw new HttpRequestException(options.BaseUrl),
+                    "status" => new HttpResponseMessage(HttpStatusCode.BadGateway),
+                    "media" => JsonResponse("""{"result":"success","data":{"admin":false}}""", "text/html"),
+                    _ => JsonResponse("{")
+                };
+            }
+        };
+        await using var client = iris.CreateClient();
+        await ExpectError(code, () => client.ListAsync(default));
+        await ExpectError("upstream_rejected", () => client.ListAsync(default));
+        Assert.Equal(1, iris.Authentications);
+        Assert.Equal(1, iris.Challenges);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -230,6 +299,64 @@ public sealed class CamerasProviderTests
 
         Assert.Equal(2, iris.Authentications);
         Assert.Equal(2, attempts);
+        Assert.Equal(expiresAgain ? 2 : 1, iris.Logouts);
+    }
+
+    [Fact]
+    public async Task EvictionLogoutIsBoundedAndCompletesBeforeRelogin()
+    {
+        var cleanupCanceled = false;
+        var attempts = 0;
+        using var iris = new IrisFixture(EnabledOptions(), SyntheticValue(), SyntheticValue(), (_, _) =>
+        {
+            if (++attempts == 1)
+            {
+                return JsonResponse("""{"result":"fail"}""");
+            }
+
+            Assert.True(cleanupCanceled);
+            return JsonResponse("""{"result":"success","data":[]}""");
+        })
+        {
+            LogoutResponse = async token =>
+            {
+                try
+                {
+                    await Task.Delay(Timeout.InfiniteTimeSpan, token);
+                    throw new InvalidOperationException("The fixture logout should have been canceled.");
+                }
+                finally
+                {
+                    cleanupCanceled = token.IsCancellationRequested;
+                }
+            }
+        };
+        await using var client = iris.CreateClient();
+        Assert.Empty(await client.ListAsync(default));
+        Assert.Equal(1, iris.Logouts);
+        Assert.Equal(2, iris.Authentications);
+        iris.LogoutResponse = null;
+    }
+
+    [Theory]
+    [InlineData("text/html", false)]
+    [InlineData("application/vnd.blueiris+json", true)]
+    public async Task CameraListAndHealthRequireJsonMediaType(string mediaType, bool valid)
+    {
+        using var iris = new IrisFixture(EnabledOptions(), SyntheticValue(), SyntheticValue(),
+            (_, _) => JsonResponse("""{"result":"success","data":[]}""", mediaType));
+        await using var client = iris.CreateClient();
+        if (valid)
+        {
+            Assert.Empty(await client.ListAsync(default));
+            Assert.Equal(new ProviderHealth(ProviderHealthStatus.Healthy, "reachable"), await client.ProbeAsync(default));
+        }
+        else
+        {
+            await ExpectError("upstream_invalid_response", () => client.ListAsync(default));
+            Assert.Equal(new ProviderHealth(ProviderHealthStatus.Degraded, "upstream_invalid_response"),
+                await client.ProbeAsync(default));
+        }
     }
 
     [Theory]
@@ -316,6 +443,8 @@ public sealed class CamerasProviderTests
         await ExpectError("invalid_request", () => client.GetAlertsAsync(null, "2026-01-01T00:00:00", null, null, null, null, default));
         await ExpectError("invalid_request", () => client.GetAlertsAsync(null, null, "0001-01-01T00:00:00Z", null, null, null, default));
         await ExpectError("invalid_request", () => client.GetAlertsAsync(null, "2026-01-01T00:00Z", "2026-01-01T00:00Z", null, null, null, default));
+        await ExpectError("invalid_request", () => client.GetAlertsAsync(null, "2026-01-01T00:00:00.1Z",
+            "2026-01-01T00:00:00.9Z", null, null, null, default));
         await ExpectError("invalid_request", () => client.GetAlertsAsync(null, "2026-01-01T00:00Z", "2026-01-08T00:00:01Z", null, null, null, default));
         await ExpectError("invalid_request", () => client.GetAlertsAsync(null, null, null, "all", null, null, default));
         await ExpectError("invalid_request", () => client.GetAlertsAsync(null, null, null, null, "a\rb", null, default));
@@ -331,7 +460,9 @@ public sealed class CamerasProviderTests
         var operations = new List<string>();
         using var iris = new IrisFixture(EnabledOptions(), SyntheticValue(), SyntheticValue(), (request, command) =>
         {
-            operations.Add(request.Method == HttpMethod.Get ? "image" : command.GetProperty("cmd").GetString()!);
+            operations.Add(request.Method == HttpMethod.Get
+                ? request.RequestUri!.AbsolutePath
+                : command.GetProperty("cmd").GetString() + ":" + command.GetProperty("path").GetString());
             return operations.Count switch
             {
                 1 => JsonResponse("""{"result":"success","data":{"camera":"front_gate"}}"""),
@@ -342,8 +473,71 @@ public sealed class CamerasProviderTests
         });
         await using var client = iris.CreateClient();
         await ExpectError("not_found", () => client.GetAlertImageAsync("@123.jpg", true, 640, 80, default));
-        Assert.Equal(new[] { "clipstats", "image", "clipstats" }, operations);
+        Assert.Equal(new[] { "clipstats:@123", "/alerts/@123.jpg", "clipstats:@123" }, operations);
         Assert.Equal(2, iris.Authentications);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task MissingClipStatsKeepsAValidSessionAndNeverFetchesAnImage(bool startsExpired, bool httpNotFound)
+    {
+        var lookups = 0;
+        var probes = 0;
+        using var iris = new IrisFixture(EnabledOptions(), SyntheticValue(), SyntheticValue(), (request, command) =>
+        {
+            Assert.Equal(HttpMethod.Post, request.Method);
+            if (command.GetProperty("cmd").GetString() == "camlist")
+            {
+                return ++probes == 1 && startsExpired
+                    ? JsonResponse("""{"result":"fail"}""")
+                    : JsonResponse("""{"result":"success","data":[]}""");
+            }
+
+            Assert.Equal("clipstats", command.GetProperty("cmd").GetString());
+            Assert.Equal("@123", command.GetProperty("path").GetString());
+            lookups++;
+            return httpNotFound
+                ? new HttpResponseMessage(HttpStatusCode.NotFound)
+                : JsonResponse("""{"result":"fail"}""");
+        });
+        await using var client = iris.CreateClient();
+        await ExpectError("not_found", () => client.GetAlertImageAsync("@123.jpg", false, null, null, default));
+        await ExpectError("not_found", () => client.GetAlertImageAsync("@123", false, null, null, default));
+        Assert.Equal(startsExpired ? 2 : 1, iris.Authentications);
+        Assert.Equal(startsExpired ? 1 : 0, iris.Logouts);
+        Assert.Equal(startsExpired ? 3 : 2, lookups);
+        Assert.Equal(httpNotFound ? 0 : lookups, probes);
+    }
+
+    [Theory]
+    [InlineData("[]", false)]
+    [InlineData("""[{"optionValue":"FRONT_GATE","group":["north_pad"]}]""", false)]
+    [InlineData("""[{"optionValue":"FRONT_GATE","group":["north_pad"]}]""", true)]
+    public async Task SnapshotRequiresPhysicalCameraOnEverySession(string cameraList, bool expiresAfterFirstCheck)
+    {
+        var checks = 0;
+        var imageGets = 0;
+        using var iris = new IrisFixture(EnabledOptions(), SyntheticValue(), SyntheticValue(), (request, command) =>
+        {
+            if (request.Method == HttpMethod.Get)
+            {
+                imageGets++;
+                Assert.Equal("/image/front_gate", request.RequestUri!.AbsolutePath);
+                return new HttpResponseMessage(HttpStatusCode.Unauthorized);
+            }
+
+            Assert.Equal("camlist", command.GetProperty("cmd").GetString());
+            return ++checks == 1 && expiresAfterFirstCheck
+                ? JsonResponse("""{"result":"success","data":[{"optionValue":"FRONT_GATE","group":null}]}""")
+                : JsonResponse($$"""{"result":"success","data":{{cameraList}}}""");
+        });
+        await using var client = iris.CreateClient();
+        await ExpectError("not_found", () => client.GetSnapshotAsync("FRONT_GATE", null, null, -1, false, default));
+        Assert.Equal(expiresAfterFirstCheck ? 2 : 1, checks);
+        Assert.Equal(expiresAfterFirstCheck ? 2 : 1, iris.Authentications);
+        Assert.Equal(expiresAfterFirstCheck ? 1 : 0, imageGets);
     }
 
     [Theory]
@@ -358,14 +552,22 @@ public sealed class CamerasProviderTests
         var options = EnabledOptions();
         options.MaxImageBytes = 65536;
         var expected = failure == "redirect" ? "upstream_unavailable" : "upstream_invalid_response";
-        using var iris = new IrisFixture(options, SyntheticValue(), SyntheticValue(), (_, _) => failure switch
+        using var iris = new IrisFixture(options, SyntheticValue(), SyntheticValue(), (request, _) =>
         {
-            "type" => ContentResponse(new ByteArrayContent([0xff, 0xd8, 0xff, 0xd9]), "text/plain"),
-            "soi" => ContentResponse(new ByteArrayContent([0, 0, 0xff, 0xd9]), "image/jpeg"),
-            "eoi" => ContentResponse(new ByteArrayContent([0xff, 0xd8, 0, 0]), "image/jpeg"),
-            "declared" => ContentResponse(new ByteArrayContent(new byte[65537]), "image/jpeg"),
-            "streamed" => ContentResponse(new StreamingBody(new byte[65537]), "image/jpeg"),
-            _ => new HttpResponseMessage(HttpStatusCode.Found)
+            if (request.Method == HttpMethod.Post)
+            {
+                return JsonResponse("""{"result":"success","data":[{"optionValue":"front_gate"}]}""");
+            }
+
+            return failure switch
+            {
+                "type" => ContentResponse(new ByteArrayContent([0xff, 0xd8, 0xff, 0xd9]), "text/plain"),
+                "soi" => ContentResponse(new ByteArrayContent([0, 0, 0xff, 0xd9]), "image/jpeg"),
+                "eoi" => ContentResponse(new ByteArrayContent([0xff, 0xd8, 0, 0]), "image/jpeg"),
+                "declared" => ContentResponse(new ByteArrayContent(new byte[65537]), "image/jpeg"),
+                "streamed" => ContentResponse(new StreamingBody(new byte[65537]), "image/jpeg"),
+                _ => new HttpResponseMessage(HttpStatusCode.Found)
+            };
         });
         await using var client = iris.CreateClient();
         await ExpectError(expected, () => client.GetSnapshotAsync("front_gate", null, null, -1, false, default));
@@ -441,8 +643,8 @@ public sealed class CamerasProviderTests
         Assert.True(new[] { options.Username, options.Password, options.BaseUrl, session, license }
             .All(secret => secret is null || !value.Contains(secret, StringComparison.Ordinal)), "A secret was exposed.");
 
-    private static HttpResponseMessage JsonResponse(string json) =>
-        ContentResponse(new StringContent(json, Encoding.UTF8), "application/json");
+    private static HttpResponseMessage JsonResponse(string json, string mediaType = "application/json") =>
+        ContentResponse(new StringContent(json, Encoding.UTF8), mediaType);
 
     private static HttpResponseMessage ContentResponse(HttpContent content, string type)
     {
@@ -484,6 +686,8 @@ public sealed class CamerasProviderTests
         public int Authentications => _authentications;
         public int Logouts => _logouts;
         public string Authentication { get; set; } = "non-admin";
+        public Func<CancellationToken, Task<HttpResponseMessage>>? AuthenticationResponse { get; set; }
+        public Func<CancellationToken, Task<HttpResponseMessage>>? LogoutResponse { get; set; }
         public Func<HttpRequestMessage, JsonElement, HttpResponseMessage> Operation { get; set; } = operation;
 
         public HttpClient CreateClient(string name) => new(this, disposeHandler: false) { Timeout = Timeout.InfiniteTimeSpan };
@@ -513,6 +717,11 @@ public sealed class CamerasProviderTests
                     Assert.True(json.GetProperty("session").GetString() == session, "The challenge session did not match.");
                     Assert.True(json.GetProperty("response").GetString() == Convert.ToHexStringLower(MD5.HashData(
                         Encoding.ASCII.GetBytes($"{options.Username}:{session}:{options.Password}"))), "The login digest did not match.");
+                    if (AuthenticationResponse is { } authenticate)
+                    {
+                        return await authenticate(cancellationToken);
+                    }
+
                     var data = new Dictionary<string, object> { ["license"] = license };
                     if (Authentication != "missing admin")
                     {
@@ -526,7 +735,9 @@ public sealed class CamerasProviderTests
                 case "logout":
                     Assert.True(json.GetProperty("session").GetString() == session, "The logout session did not match.");
                     Interlocked.Increment(ref _logouts);
-                    return JsonResponse("""{"result":"success"}""");
+                    return LogoutResponse is { } logout
+                        ? await logout(cancellationToken)
+                        : JsonResponse("""{"result":"success"}""");
                 default:
                     Assert.True(json.GetProperty("session").GetString() == session, "The command session did not match.");
                     return Operation(request, json);

@@ -86,18 +86,18 @@ public sealed partial class HubSecurityTests
         var alertResult = await CallTool(client, token, CameraAlerts, new { view = "confirmed", search = "person", limit = 1 });
         var alert = Assert.Single(alertResult.GetProperty("structuredContent").GetProperty("alerts").EnumerateArray());
         Assert.Equal("front_gate", alert.GetProperty("camera").GetString());
-        Assert.Equal("@21.jpg", alert.GetProperty("path").GetString());
+        Assert.Equal("@123.jpg", alert.GetProperty("path").GetString());
         Assert.Equal("0", alert.GetProperty("newAlertTime").GetString());
         Assert.Equal(5, alert.GetProperty("triggerOffset").GetInt32());
 
         var image = await CallTool(client, token, CameraAlertImage,
-            new { alertPath = "@21.jpg", fullJpeg = true, width = 640, quality = 75 });
-        AssertCameraImage(image, "@21.jpg");
-        var deniedImage = await CallTool(client, token, CameraAlertImage, new { alertPath = "@22.jpg" });
+            new { alertPath = "@123.jpg", fullJpeg = true, width = 640, quality = 75 });
+        AssertCameraImage(image, "@123.jpg");
+        var deniedImage = await CallTool(client, token, CameraAlertImage, new { alertPath = "@124.jpg" });
         AssertCameraError(deniedImage, "not_found");
 
-        Assert.Equal(new[] { "challenge", "login", "camlist", "/image/front_gate", "alertlist",
-            "clipstats", "/alerts/@21.jpg", "clipstats" }, iris.Requests);
+        Assert.Equal(new[] { "challenge", "login", "camlist", "camlist", "/image/front_gate", "alertlist",
+            "clipstats", "/alerts/@123.jpg", "clipstats" }, iris.Requests);
         AssertNoValues(new[] { listResult, snapshot, alertResult, image, deniedImage }.Select(result => result.GetRawText()),
             iris.Username, iris.Password, iris.Session, iris.License, upstream.Urls.Single(), "private_cam");
 
@@ -186,6 +186,23 @@ public sealed partial class HubSecurityTests
         AssertCameraHealth(invalid, "Degraded", "upstream_invalid_response");
         AssertNoValues([invalid.GetRawText()], sensitiveValues);
 
+        iris.CameraListMode = "html";
+        foreach (var path in new[] { "/health/ready", "/health" })
+        {
+            var wrongMediaType = await privateClient.GetFromJsonAsync<JsonElement>(path);
+            AssertCameraHealth(wrongMediaType, "Degraded", "upstream_invalid_response");
+        }
+
+        using var htmlDiagnosticsRequest = new HttpRequestMessage(HttpMethod.Get, "/diagnostics");
+        htmlDiagnosticsRequest.Headers.Add("X-Api-Key", diagnosticsKey);
+        using var htmlDiagnosticsResponse = await privateClient.SendAsync(htmlDiagnosticsRequest);
+        Assert.Equal(HttpStatusCode.OK, htmlDiagnosticsResponse.StatusCode);
+        var htmlDiagnostics = await htmlDiagnosticsResponse.Content.ReadFromJsonAsync<JsonElement>();
+        var htmlProvider = GetCamerasDiagnostics(htmlDiagnostics);
+        Assert.Equal("Degraded", htmlProvider.GetProperty("health").GetString());
+        Assert.Equal("upstream_invalid_response", htmlProvider.GetProperty("summary").GetString());
+        AssertNoValues([htmlDiagnostics.GetRawText()], sensitiveValues);
+
         iris.CameraListMode = "stall";
         var elapsed = Stopwatch.StartNew();
         var unavailable = await privateClient.GetFromJsonAsync<JsonElement>("/health/ready");
@@ -198,13 +215,57 @@ public sealed partial class HubSecurityTests
         Assert.Equal(HttpStatusCode.OK, responseWithKey.StatusCode);
         Assert.True(responseWithKey.Headers.CacheControl!.NoStore);
         var diagnostics = await responseWithKey.Content.ReadFromJsonAsync<JsonElement>();
-        var provider = Assert.Single(diagnostics.GetProperty("providers").EnumerateArray(),
-            entry => entry.GetProperty("name").GetString() == "Cameras");
+        var provider = GetCamerasDiagnostics(diagnostics);
         Assert.True(provider.GetProperty("enabled").GetBoolean());
         Assert.Equal(new[] { HvoScopes.CamerasRead }, Strings(provider.GetProperty("requiredScopes")));
         Assert.Equal("Healthy", provider.GetProperty("health").GetString());
         AssertNoValues([diagnostics.GetRawText()], sensitiveValues);
         AssertNoValues(logs.Lines, [.. sensitiveValues, "session="]);
+    }
+
+    [Theory]
+    [InlineData("Providers:Cameras:Username", null)]
+    [InlineData("Providers:Cameras:Username", "_FILE")]
+    [InlineData("Providers:Cameras:Username", "__FILE")]
+    [InlineData("Providers:Cameras:Password", null)]
+    [InlineData("Providers:Cameras:Password", "_FILE")]
+    [InlineData("Providers:Cameras:Password", "__FILE")]
+    [InlineData("Providers:Weather:ApiKey", null)]
+    public void InlineSecretsConflictWithFileSelectors(string key, string? suffix)
+    {
+        using var secrets = new TestDirectory("mcp-conflicting-secrets-");
+        var selector = Path.Combine(secrets.FullName, "credential");
+        var inlineValue = Convert.ToHexString(RandomNumberGenerator.GetBytes(16));
+        var fileValue = Convert.ToHexString(RandomNumberGenerator.GetBytes(16));
+        File.WriteAllText(selector, fileValue);
+
+        var variable = suffix is null ? null : key.Replace(":", "__", StringComparison.Ordinal) + suffix;
+        var previous = variable is null ? null : Environment.GetEnvironmentVariable(variable);
+        try
+        {
+            if (variable is not null)
+            {
+                Environment.SetEnvironmentVariable(variable, selector);
+            }
+
+            var error = Assert.Throws<InvalidOperationException>(() => CreateKestrelApp(secrets.FullName, builder =>
+            {
+                builder.Configuration[key] = inlineValue;
+                if (variable is null)
+                {
+                    builder.Configuration[key + "File"] = selector;
+                }
+            }));
+            Assert.Contains("either an inline secret or a file selector", error.Message);
+            AssertNoValues([error.ToString()], inlineValue, fileValue, selector, secrets.FullName);
+        }
+        finally
+        {
+            if (variable is not null)
+            {
+                Environment.SetEnvironmentVariable(variable, previous);
+            }
+        }
     }
 
     [Fact]
@@ -330,6 +391,10 @@ public sealed partial class HubSecurityTests
         Assert.Equal(summary, check.GetProperty("summary").GetString());
     }
 
+    private static JsonElement GetCamerasDiagnostics(JsonElement payload) =>
+        Assert.Single(payload.GetProperty("providers").EnumerateArray(),
+            entry => entry.GetProperty("name").GetString() == "Cameras");
+
     private sealed class BlueIrisFixture
     {
         public ConcurrentQueue<string> Requests { get; } = new();
@@ -371,12 +436,17 @@ public sealed partial class HubSecurityTests
                     await context.Response.WriteAsJsonAsync(new { result = "success" });
                     break;
                 case "camlist" when CameraListMode == "stall":
+                    context.Response.ContentType = "application/json";
                     await context.Response.WriteAsync("{", context.RequestAborted);
                     await context.Response.Body.FlushAsync(context.RequestAborted);
                     await Task.Delay(TimeSpan.FromSeconds(6), context.RequestAborted);
                     break;
                 case "camlist" when CameraListMode == "malformed":
                     await context.Response.WriteAsJsonAsync(new { result = "success", data = new object?[] { null }, license = License });
+                    break;
+                case "camlist" when CameraListMode == "html":
+                    context.Response.ContentType = "text/html";
+                    await context.Response.WriteAsync("""{"result":"success","data":[]}""");
                     break;
                 case "camlist":
                     await context.Response.WriteAsJsonAsync(new
@@ -402,13 +472,15 @@ public sealed partial class HubSecurityTests
                         result = "success",
                         data = new[]
                         {
-                            new { camera = "private_cam", path = "@22.jpg", newalerttime = "0", triggeroffset = 0 },
-                            new { camera = "FRONT_GATE", path = "@21.jpg", newalerttime = "0", triggeroffset = 5 }
+                            new { camera = "private_cam", path = "@124.jpg", newalerttime = "0", triggeroffset = 0 },
+                            new { camera = "FRONT_GATE", path = "@123.jpg", newalerttime = "0", triggeroffset = 5 }
                         }
                     });
                     break;
                 case "clipstats":
-                    var camera = payload.GetProperty("path").GetString() == "@21.jpg" ? "FRONT_GATE" : "private_cam";
+                    var locator = payload.GetProperty("path").GetString();
+                    Assert.Contains(locator, new[] { "@123", "@124" });
+                    var camera = locator == "@123" ? "FRONT_GATE" : "private_cam";
                     await context.Response.WriteAsJsonAsync(new { result = "success", data = new { camera } });
                     break;
                 default:
@@ -427,7 +499,7 @@ public sealed partial class HubSecurityTests
                 return;
             }
 
-            Assert.True(path is "/image/front_gate" or "/alerts/@21.jpg", "Unexpected fixture image path.");
+            Assert.True(path is "/image/front_gate" or "/alerts/@123.jpg", "Unexpected fixture image path.");
             Assert.Equal("640", context.Request.Query["w"].ToString());
             if (path == "/image/front_gate")
             {

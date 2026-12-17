@@ -32,7 +32,7 @@ internal sealed class BlueIrisCameraClient(IHttpClientFactory clients, IOptions<
 
     private readonly SemaphoreSlim _loginGate = new(1);
     private Session? _session;
-    // Read and written only while holding the login gate.
+    // Session and cooldown state are guarded by the login gate.
     private long? _authFailedAt;
     private int _disposed;
 
@@ -62,6 +62,13 @@ internal sealed class BlueIrisCameraClient(IHttpClientFactory clients, IOptions<
 
         return RunAsync(async (client, session, token) =>
         {
+            var cameras = await ReadCameraListAsync(client, session, token);
+            var matches = cameras.Where(entry => string.Equals(entry.ShortName, canonical, StringComparison.OrdinalIgnoreCase)).ToArray();
+            if (matches.Length == 0 || matches.Any(entry => !entry.IsPhysical))
+            {
+                throw ImageNotFound();
+            }
+
             var path = QueryHelpers.AddQueryString("image/" + Uri.EscapeDataString(canonical), new Dictionary<string, string?>
             {
                 ["session"] = session.Value,
@@ -161,10 +168,20 @@ internal sealed class BlueIrisCameraClient(IHttpClientFactory clients, IOptions<
         }
 
         ValidateImageSize(width, quality);
+        var extension = alertPath.IndexOf('.');
+        var locator = extension < 0 ? alertPath : alertPath[..extension];
         return RunAsync(async (client, session, token) =>
         {
-            var stats = await ReadCommandAsync<ClipStats>(client,
-                new { cmd = "clipstats", session = session.Value, path = alertPath }, token);
+            var response = await PostJsonAsync(client,
+                new { cmd = "clipstats", session = session.Value, path = locator }, token, imageLookup: true);
+            if (response.Result == "fail")
+            {
+                // A bare failure is ambiguous. Confirm the session before deciding whether to retry.
+                await ReadCameraListAsync(client, session, token);
+                throw ImageNotFound();
+            }
+
+            var stats = ReadCommandData<ClipStats>(response);
             if (stats.Camera is null || !_allowedCameras.TryGetValue(stats.Camera, out var owner))
             {
                 throw ImageNotFound();
@@ -202,13 +219,7 @@ internal sealed class BlueIrisCameraClient(IHttpClientFactory clients, IOptions<
 
     private async Task<CameraSummary[]> ListAsync(HttpClient client, Session session, CancellationToken cancellationToken)
     {
-        var cameras = await ReadCommandAsync<BlueIrisCamera[]>(client,
-            new { cmd = "camlist", session = session.Value }, cancellationToken);
-        if (cameras.Any(camera => camera is null || !camera.IsValid))
-        {
-            throw BlueIrisException.InvalidResponse();
-        }
-
+        var cameras = await ReadCameraListAsync(client, session, cancellationToken);
         var results = new List<CameraSummary>();
         foreach (var camera in cameras)
         {
@@ -221,6 +232,19 @@ internal sealed class BlueIrisCameraClient(IHttpClientFactory clients, IOptions<
         }
 
         return results.ToArray();
+    }
+
+    private async Task<BlueIrisCamera[]> ReadCameraListAsync(
+        HttpClient client, Session session, CancellationToken cancellationToken)
+    {
+        var cameras = await ReadCommandAsync<BlueIrisCamera[]>(client,
+            new { cmd = "camlist", session = session.Value }, cancellationToken);
+        if (cameras.Any(camera => camera is null || !camera.IsValid))
+        {
+            throw BlueIrisException.InvalidResponse();
+        }
+
+        return cameras;
     }
 
     private async Task<T> RunAsync<T>(
@@ -242,8 +266,7 @@ internal sealed class BlueIrisCameraClient(IHttpClientFactory clients, IOptions<
                 }
                 catch (SessionExpiredException)
                 {
-                    // A late failure from an old session must not evict a replacement.
-                    Interlocked.CompareExchange(ref _session, null, session);
+                    await EvictSessionAsync(client, session, deadline.Token);
                     if (attempt == 1)
                     {
                         throw BlueIrisException.Rejected();
@@ -263,13 +286,33 @@ internal sealed class BlueIrisCameraClient(IHttpClientFactory clients, IOptions<
         }
     }
 
+    private async Task EvictSessionAsync(HttpClient client, Session session, CancellationToken cancellationToken)
+    {
+        await _loginGate.WaitAsync(cancellationToken);
+        try
+        {
+            // Serialize logout with re-login. A stale failure must not log out a replacement.
+            if (ReferenceEquals(_session, session))
+            {
+                _session = null;
+                using var cleanup = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                cleanup.CancelAfter(TimeSpan.FromMilliseconds(250));
+                await TryLogoutAsync(client, session.Value, cleanup.Token);
+            }
+        }
+        finally
+        {
+            _loginGate.Release();
+        }
+    }
+
     private async Task<Session> GetSessionAsync(HttpClient client, CancellationToken cancellationToken)
     {
         await _loginGate.WaitAsync(cancellationToken);
         try
         {
             ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-            if (Volatile.Read(ref _session) is { } current)
+            if (_session is { } current)
             {
                 return current;
             }
@@ -280,6 +323,7 @@ internal sealed class BlueIrisCameraClient(IHttpClientFactory clients, IOptions<
                 throw BlueIrisException.Rejected();
             }
 
+            var submitted = false;
             try
             {
                 var challenge = await PostJsonAsync(client, new { cmd = "login" }, cancellationToken);
@@ -290,8 +334,11 @@ internal sealed class BlueIrisCameraClient(IHttpClientFactory clients, IOptions<
 
                 var digest = Convert.ToHexStringLower(MD5.HashData(
                     Encoding.ASCII.GetBytes($"{_options.Username}:{challenge.Session}:{_options.Password}")));
+                cancellationToken.ThrowIfCancellationRequested();
+                submitted = true;
                 var login = await PostJsonAsync(client,
                     new { cmd = "login", session = challenge.Session, response = digest }, cancellationToken);
+                cancellationToken.ThrowIfCancellationRequested();
                 if (login.Result != "success")
                 {
                     if (login.Result == "fail")
@@ -305,7 +352,6 @@ internal sealed class BlueIrisCameraClient(IHttpClientFactory clients, IOptions<
                 var token = login.Session ?? challenge.Session!;
                 if (_options.RequireNonAdminUser && !IsNonAdmin(login.Data))
                 {
-                    _authFailedAt = clock.GetTimestamp();
                     await TryLogoutAsync(client, IsSessionToken(token) ? token : challenge.Session!, cancellationToken);
                     throw BlueIrisException.Rejected();
                 }
@@ -318,13 +364,18 @@ internal sealed class BlueIrisCameraClient(IHttpClientFactory clients, IOptions<
 
                 var session = new Session(token);
                 _authFailedAt = null;
-                Volatile.Write(ref _session, session);
+                _session = session;
                 return session;
             }
             catch (SessionExpiredException)
             {
                 _authFailedAt = clock.GetTimestamp();
                 throw BlueIrisException.Rejected();
+            }
+            catch when (submitted)
+            {
+                _authFailedAt = clock.GetTimestamp();
+                throw;
             }
         }
         finally
@@ -342,6 +393,11 @@ internal sealed class BlueIrisCameraClient(IHttpClientFactory clients, IOptions<
             throw new SessionExpiredException();
         }
 
+        return ReadCommandData<T>(response);
+    }
+
+    private static T ReadCommandData<T>(BlueIrisEnvelope response) where T : class
+    {
         if (response.Result != "success" || response.Data.ValueKind is JsonValueKind.Undefined or JsonValueKind.Null)
         {
             throw BlueIrisException.InvalidResponse();
@@ -350,14 +406,28 @@ internal sealed class BlueIrisCameraClient(IHttpClientFactory clients, IOptions<
         return response.Data.Deserialize<T>(Json) ?? throw BlueIrisException.InvalidResponse();
     }
 
-    private async Task<BlueIrisEnvelope> PostJsonAsync(HttpClient client, object command, CancellationToken cancellationToken)
+    private async Task<BlueIrisEnvelope> PostJsonAsync(
+        HttpClient client, object command, CancellationToken cancellationToken, bool imageLookup = false)
     {
         using var request = new HttpRequestMessage(HttpMethod.Post, new Uri(_baseUri!, "json"))
         {
             Content = JsonContent.Create(command)
         };
         using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+        if (imageLookup && response.StatusCode == HttpStatusCode.NotFound)
+        {
+            throw ImageNotFound();
+        }
+
         RequireSuccess(response.StatusCode);
+        var mediaType = response.Content.Headers.ContentType?.MediaType;
+        if (!string.Equals(mediaType, "application/json", StringComparison.OrdinalIgnoreCase) &&
+            !(mediaType is not null && mediaType.StartsWith("application/", StringComparison.OrdinalIgnoreCase) &&
+                mediaType.EndsWith("+json", StringComparison.OrdinalIgnoreCase)))
+        {
+            throw BlueIrisException.InvalidResponse();
+        }
+
         await response.Content.LoadIntoBufferAsync(MaxJsonBytes, cancellationToken);
         await using var body = await response.Content.ReadAsStreamAsync(cancellationToken);
         return await JsonSerializer.DeserializeAsync<BlueIrisEnvelope>(body, Json, cancellationToken)
@@ -425,8 +495,9 @@ internal sealed class BlueIrisCameraClient(IHttpClientFactory clients, IOptions<
         await _loginGate.WaitAsync();
         try
         {
-            if (Interlocked.Exchange(ref _session, null) is { } session)
+            if (_session is { } session)
             {
+                _session = null;
                 using var client = clients.CreateClient(ClientName);
                 using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(Math.Min(_options.TimeoutSeconds, 2)));
                 await TryLogoutAsync(client, session.Value, deadline.Token);

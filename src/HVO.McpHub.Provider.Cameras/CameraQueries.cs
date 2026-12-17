@@ -20,7 +20,14 @@ internal static partial class CameraQueries
             throw InvalidWindow();
         }
 
-        return (first.ToUnixTimeSeconds(), to.ToUnixTimeSeconds());
+        var startEpoch = first.ToUnixTimeSeconds();
+        var endEpoch = to.ToUnixTimeSeconds();
+        if (endEpoch <= startEpoch)
+        {
+            throw BlueIrisException.InvalidRequest("Start and end must span distinct Unix seconds.");
+        }
+
+        return (startEpoch, endEpoch);
     }
 
     public static bool IsAlertPath(string? value) => value is not null && AlertPathPattern().IsMatch(value);

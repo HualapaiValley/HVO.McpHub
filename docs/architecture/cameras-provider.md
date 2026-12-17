@@ -19,19 +19,30 @@ alert record, when applicable, and gives the byte count and media type. Image
 responses must have HTTP status 200, the JPEG media type, and JPEG start and end
 markers. The client caps the response body before reading it into the result.
 
-The client uses the configured spelling of each allowlisted short name in
-upstream requests. With no camera specified, alert listing queries Blue Iris's
+Configure `AllowedCameras` with physical camera short names only. The client
+checks `camlist` before each snapshot fetch, including on a replacement session,
+and returns `not_found` for missing cameras and group entries. It uses the
+configured spelling of each allowlisted short name in upstream requests.
+With no camera specified, alert listing queries Blue Iris's
 `index` and filters each row against the allowlist before applying the result
-limit. For alert images, the client resolves the record with `clipstats` and
-verifies its owner before fetching the JPEG. An image retry after session
-expiry repeats the ownership check using the replacement session.
+limit. For alert images, the client sends the bare locator, such as `@123`, to
+`clipstats` and verifies its owner before fetching the full image path, such
+as `/alerts/@123.jpg`. An image retry after session expiry repeats the ownership
+check. For an ambiguous `clipstats` failure, a successful `camlist` confirms
+the session is still valid and the tool returns `not_found`.
 
 The client uses the Blue Iris 6.1.x two-step session challenge and serializes
-login attempts. The default policy requires an explicit non-admin response.
-Rejected credentials or account privileges start a cooldown. A tool can
-refresh an expired session once within its original deadline. The client
-attempts to log out at shutdown. It disables redirects, cookies, proxies, and
-HTTP client loggers. JSON bodies are capped at 256 KiB. The [Blue Iris manual](https://blueirissoftware.com/BlueIris.PDF) describes the upstream protocol.
+login attempts. Use either an inline value or one explicit file selector per
+credential. Startup rejects a non-empty inline value combined with a
+configuration or environment file selector for that credential. The default
+account policy requires an explicit non-admin response.
+
+Rejected credentials or account privileges and indeterminate credential
+submissions start a cooldown. A tool can refresh an expired session once
+within its original deadline. The client attempts bounded logout on eviction
+and at shutdown. It disables redirects, cookies, proxies, and HTTP client
+loggers. Responses from `/json` require `application/json` or a JSON-suffixed
+application media type and are capped at 256 KiB. The [Blue Iris manual](https://blueirissoftware.com/BlueIris.PDF) describes the upstream protocol.
 
 The Hub runs the provider probe on private `/health/ready`, `/health`, and
 API-key-gated `/diagnostics`. Liveness never calls Blue Iris. The probe uses a
