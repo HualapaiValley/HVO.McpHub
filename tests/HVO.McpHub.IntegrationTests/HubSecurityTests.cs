@@ -23,7 +23,7 @@ using Xunit;
 
 namespace HVO.McpHub.IntegrationTests;
 
-public sealed class HubSecurityTests(KeycloakFixture keycloak) : IClassFixture<KeycloakFixture>
+public sealed partial class HubSecurityTests(KeycloakFixture keycloak) : IClassFixture<KeycloakFixture>
 {
     private const string MetadataUrl = "https://mcp.hualapaivalleyobservatory.org/.well-known/oauth-protected-resource/mcp";
     private const string ProtocolVersion = "2025-11-25";
@@ -522,7 +522,8 @@ public sealed class HubSecurityTests(KeycloakFixture keycloak) : IClassFixture<K
     private static void AssertAudit(LogCapture capture, string decision, string tool, string scopes)
     {
         var audit = Assert.Single(capture.Lines.Select(line => JsonSerializer.Deserialize<JsonElement>(line)),
-            entry => entry.GetProperty("category").GetString() == typeof(ToolAuthorization).FullName);
+            entry => entry.GetProperty("category").GetString() == typeof(ToolAuthorization).FullName &&
+                entry.GetProperty("eventId").GetInt32() == ToolAuthorization.AuditEvent.Id);
         var fields = audit.GetProperty("fields");
         Assert.Equal(decision, fields.GetProperty("Decision").GetString());
         Assert.Equal(KeycloakFixture.Caller, fields.GetProperty("Caller").GetString());

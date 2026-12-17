@@ -2,6 +2,8 @@ using System.Net;
 using System.Security.Cryptography;
 using System.Text;
 using HVO.McpHub.Abstractions;
+using HVO.McpHub.Provider.Weather;
+using Microsoft.Extensions.Diagnostics.HealthChecks;
 using Microsoft.Extensions.Options;
 using Microsoft.Net.Http.Headers;
 using ModelContextProtocol.Server;
@@ -17,7 +19,10 @@ internal static class HubApplication
 
     public static WebApplication Build(WebApplicationBuilder builder)
     {
-        builder.Configuration.AddFileSecrets();
+        builder.Configuration.AddFileSecrets(fileSettings: new Dictionary<string, string>
+        {
+            [WeatherProviderOptions.SectionName + ":ApiKeyFile"] = "Providers__Weather__ApiKey"
+        });
         builder.Logging.UseRedactedConsole();
 
         builder.Services.AddOptions<ListenerOptions>()
@@ -46,7 +51,8 @@ internal static class HubApplication
         builder.Services.AddHttpContextAccessor();
         builder.Services.AddSingleton(services =>
             new DiagnosticsApiKey(services.GetRequiredService<IConfiguration>()["Diagnostics:ApiKey"]));
-        builder.Services.AddHubTools();
+        WeatherProviderModule.Register(builder.Services.AddHubTools());
+        builder.Services.AddHubHealth();
 
         var app = builder.Build();
         app.Services.GetRequiredService<ToolAuthorization>()
@@ -87,8 +93,8 @@ internal static class HubApplication
         app.MapGet(MetadataRootPath, ProtectedResourceMetadata).AllowAnonymous();
         app.MapGet(MetadataResourcePath, ProtectedResourceMetadata).AllowAnonymous();
         app.MapGet("/health/live", () => Results.Ok(new { status = "live" }));
-        app.MapGet("/health/ready", () => Results.Ok(new { status = "ready" }));
-        app.MapGet("/health", () => Results.Ok(new { status = "ready" }));
+        app.MapGet("/health/ready", HubHealth.Readiness);
+        app.MapGet("/health", HubHealth.Readiness);
         app.MapGet(DiagnosticsPath, Diagnostics);
         return app;
     }
@@ -101,7 +107,9 @@ internal static class HubApplication
         scopes_supported = HvoScopes.AllScopes
     });
 
-    private static IResult Diagnostics(HttpContext context, DiagnosticsApiKey apiKey, IOptions<AuthOptions> auth)
+    private static async Task<IResult> Diagnostics(
+        HttpContext context, DiagnosticsApiKey apiKey, IOptions<AuthOptions> auth,
+        IEnumerable<IMcpProviderModule> modules, HealthCheckService checks, CancellationToken cancellationToken)
     {
         if (!apiKey.IsConfigured)
         {
@@ -128,14 +136,24 @@ internal static class HubApplication
         }
 
         context.Response.Headers[HeaderNames.CacheControl] = "no-store";
+        var report = await checks.CheckHealthAsync(cancellationToken);
         return Results.Ok(new
         {
-            status = "ready",
+            status = report.Status == HealthStatus.Healthy ? "ready" : report.Status.ToString().ToLowerInvariant(),
             service = HubTools.ServiceName,
             version = HubTools.ServiceVersion,
             runtime = Environment.Version.ToString(),
             listener = "private",
-            issuer = auth.Value.Authority
+            issuer = auth.Value.Authority,
+            providers = modules.Select(module => new
+            {
+                name = module.Name,
+                enabled = module.Configuration.Enabled,
+                requiredScopes = module.RequiredScopes,
+                hasApiKey = module.Configuration.HasApiKey,
+                health = report.Entries[module.Name].Status.ToString(),
+                summary = HubHealth.Summary(report.Entries[module.Name])
+            })
         });
     }
 }

@@ -111,7 +111,8 @@ internal sealed class RedactedConsoleFormatter(SensitiveLogValues redaction) : C
             .ToArray();
 
         // Audit state contains only vetted identifiers and server-generated values.
-        var isToolAudit = entry.Category == typeof(ToolAuthorization).FullName && entry.EventId == ToolAuthorization.AuditEvent;
+        var isToolAudit = entry.Category == typeof(ToolAuthorization).FullName &&
+            (entry.EventId == ToolAuthorization.AuditEvent || entry.EventId == ToolAuthorization.OutcomeEvent);
         var fields = new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (var (key, value) in properties)
         {

@@ -5,7 +5,8 @@ namespace HVO.McpHub.Host;
 
 internal static class FileSecrets
 {
-    public static void AddFileSecrets(this ConfigurationManager configuration, IDictionary? environment = null)
+    public static void AddFileSecrets(this ConfigurationManager configuration, IDictionary? environment = null,
+        IReadOnlyDictionary<string, string>? fileSettings = null)
     {
         const string suffix = "_FILE";
         var files = (environment ?? Environment.GetEnvironmentVariables()).Cast<DictionaryEntry>()
@@ -13,6 +14,14 @@ internal static class FileSecrets
             .Select(entry => (Stem: ((string)entry.Key)[..^suffix.Length], Path: (string)entry.Value!))
             .Where(entry => entry.Stem.Contains("__", StringComparison.Ordinal))
             .ToDictionary(entry => entry.Stem, entry => entry.Path);
+
+        foreach (var (setting, stem) in fileSettings ?? new Dictionary<string, string>())
+        {
+            if (configuration[setting] is { } path && !files.TryAdd(stem, path))
+            {
+                throw new InvalidOperationException("File secret overrides contain duplicate configuration keys.");
+            }
+        }
 
         ((IConfigurationBuilder)configuration).Add(
             new FileSecretSource(configuration["Secrets:Directory"] ?? "/run/secrets", files));
