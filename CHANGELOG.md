@@ -4,6 +4,8 @@ This file follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.1.0-beta.1] - 2026-12-17
+
 ### Added
 
 - Beta 1 AMD64 and ARM64 Docker packaging, hardened Compose defaults, a native `--healthcheck` probe, and a container security rehearsal.
