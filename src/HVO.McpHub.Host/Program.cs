@@ -1,9 +1,5 @@
-var builder = WebApplication.CreateBuilder(args);
-var app = builder.Build();
+using HVO.McpHub.Host;
 
-app.MapGet("/health/live", () => Results.Ok(new { status = "live" }));
-app.MapGet("/health/ready", () => Results.Ok(new { status = "ready" }));
-
-app.Run();
+HubApplication.Build(WebApplication.CreateBuilder(args)).Run();
 
 public partial class Program;

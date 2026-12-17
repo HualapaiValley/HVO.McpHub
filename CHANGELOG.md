@@ -6,6 +6,7 @@ This file follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Phase 1 Slice 1 core MCP host with Keycloak OAuth 2.1 JWT authentication, RFC 9728 metadata, per-tool scopes, isolated Kestrel listeners, and file-backed secrets.
 - Pinned .NET 10 solution with the MCP provider contract, canonical scopes, and host health endpoints.
 - Hardware-free tests, NuGet lockfiles, and build and test checks in GitHub Actions.
 - Architecture and deployment notes for Keycloak, the Alexa relay, and HVO Docker.
