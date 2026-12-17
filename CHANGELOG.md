@@ -4,6 +4,10 @@ This file follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Send Blue Iris JSON commands with a `Content-Length` header for HTTP/1.0 compatibility.
+
 ## [0.1.0-beta.1] - 2026-12-17
 
 ### Added

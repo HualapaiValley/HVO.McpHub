@@ -421,6 +421,15 @@ public sealed partial class HubSecurityTests
             }
 
             Assert.Equal("/json", context.Request.Path.Value);
+            Assert.True(HttpMethods.IsPost(context.Request.Method));
+            if (context.Request.ContentLength is null || context.Request.Headers.GetCommaSeparatedValues("Transfer-Encoding")
+                .Contains("chunked", StringComparer.OrdinalIgnoreCase))
+            {
+                context.Response.StatusCode = StatusCodes.Status501NotImplemented;
+                context.Response.ContentLength = 0;
+                return;
+            }
+
             var payload = await context.Request.ReadFromJsonAsync<JsonElement>();
             var command = payload.GetProperty("cmd").GetString()!;
             if (command == "login" && !payload.TryGetProperty("response", out _))

@@ -42,7 +42,9 @@ Rejected credentials or account privileges and indeterminate credential
 submissions start a cooldown. A tool can refresh an expired session once
 within its original deadline. The client attempts bounded logout on eviction
 and at shutdown. It disables redirects, cookies, proxies, and HTTP client
-loggers. Responses from `/json` require `application/json` or a JSON-suffixed
+loggers. The client buffers each `/json` POST as UTF-8 to send an explicit
+`Content-Length`. Blue Iris's HTTP/1.0 server rejects chunked POST bodies.
+Responses from `/json` require `application/json` or a JSON-suffixed
 application media type and are capped at 256 KiB. The [Blue Iris manual](https://blueirissoftware.com/BlueIris.PDF) describes the upstream protocol.
 
 The Hub runs the provider probe on private `/health/ready`, `/health`, and
