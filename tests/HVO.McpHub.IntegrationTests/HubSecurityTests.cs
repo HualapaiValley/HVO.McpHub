@@ -330,12 +330,14 @@ public sealed partial class HubSecurityTests(KeycloakFixture keycloak) : IClassF
                 "An application log included a diagnostics credential."));
 
         const string variable = "Diagnostics__ApiKey_FILE";
+        var inlineKey = Convert.ToHexString(RandomNumberGenerator.GetBytes(16));
         var previousPath = Environment.GetEnvironmentVariable(variable);
         WebApplication overrideApp;
         try
         {
             Environment.SetEnvironmentVariable(variable, Path.Combine(secrets.FullName, overrideName));
-            overrideApp = CreateKestrelApp(secrets.FullName);
+            overrideApp = CreateKestrelApp(secrets.FullName, builder =>
+                builder.Configuration["Diagnostics:ApiKey"] = inlineKey);
         }
         finally
         {
@@ -346,6 +348,7 @@ public sealed partial class HubSecurityTests(KeycloakFixture keycloak) : IClassF
         {
             await overrideApp.StartAsync();
             using var overrideClient = new HttpClient { BaseAddress = ListenerUrls(overrideApp).Private };
+            await AssertDiagnostics(overrideClient, inlineKey, HttpStatusCode.Unauthorized);
             await AssertDiagnostics(overrideClient, key, HttpStatusCode.Unauthorized);
             await AssertDiagnostics(overrideClient, overrideKey, HttpStatusCode.OK);
         }

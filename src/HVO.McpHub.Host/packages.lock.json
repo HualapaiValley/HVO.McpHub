@@ -83,6 +83,13 @@
       "hvo.mcphub.abstractions": {
         "type": "Project"
       },
+      "hvo.mcphub.provider.cameras": {
+        "type": "Project",
+        "dependencies": {
+          "HVO.McpHub.Abstractions": "[1.0.0, )",
+          "ModelContextProtocol": "[2.4.1, )"
+        }
+      },
       "hvo.mcphub.provider.weather": {
         "type": "Project",
         "dependencies": {

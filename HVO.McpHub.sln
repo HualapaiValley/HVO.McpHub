@@ -17,6 +17,8 @@ Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "HVO.McpHub.IntegrationTests
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "HVO.McpHub.Provider.Weather", "src\HVO.McpHub.Provider.Weather\HVO.McpHub.Provider.Weather.csproj", "{2FD4F426-D7FC-4E37-89DA-63134BF31DDC}"
 EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "HVO.McpHub.Provider.Cameras", "src\HVO.McpHub.Provider.Cameras\HVO.McpHub.Provider.Cameras.csproj", "{883FD624-D836-485E-B6A8-9417DC376BB1}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
@@ -87,6 +89,18 @@ Global
 		{2FD4F426-D7FC-4E37-89DA-63134BF31DDC}.Release|x64.Build.0 = Release|Any CPU
 		{2FD4F426-D7FC-4E37-89DA-63134BF31DDC}.Release|x86.ActiveCfg = Release|Any CPU
 		{2FD4F426-D7FC-4E37-89DA-63134BF31DDC}.Release|x86.Build.0 = Release|Any CPU
+		{883FD624-D836-485E-B6A8-9417DC376BB1}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{883FD624-D836-485E-B6A8-9417DC376BB1}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{883FD624-D836-485E-B6A8-9417DC376BB1}.Debug|x64.ActiveCfg = Debug|Any CPU
+		{883FD624-D836-485E-B6A8-9417DC376BB1}.Debug|x64.Build.0 = Debug|Any CPU
+		{883FD624-D836-485E-B6A8-9417DC376BB1}.Debug|x86.ActiveCfg = Debug|Any CPU
+		{883FD624-D836-485E-B6A8-9417DC376BB1}.Debug|x86.Build.0 = Debug|Any CPU
+		{883FD624-D836-485E-B6A8-9417DC376BB1}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{883FD624-D836-485E-B6A8-9417DC376BB1}.Release|Any CPU.Build.0 = Release|Any CPU
+		{883FD624-D836-485E-B6A8-9417DC376BB1}.Release|x64.ActiveCfg = Release|Any CPU
+		{883FD624-D836-485E-B6A8-9417DC376BB1}.Release|x64.Build.0 = Release|Any CPU
+		{883FD624-D836-485E-B6A8-9417DC376BB1}.Release|x86.ActiveCfg = Release|Any CPU
+		{883FD624-D836-485E-B6A8-9417DC376BB1}.Release|x86.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE
@@ -97,5 +111,6 @@ Global
 		{751851BE-57FF-4912-AF7D-9F6154D65769} = {0AB3BF05-4346-4AA6-1389-037BE0695223}
 		{A75AB3A4-EC1A-4DFC-AF94-1ACB8E4947C0} = {0AB3BF05-4346-4AA6-1389-037BE0695223}
 		{2FD4F426-D7FC-4E37-89DA-63134BF31DDC} = {827E0CD3-B72D-47B6-A68D-7590B98EB39B}
+		{883FD624-D836-485E-B6A8-9417DC376BB1} = {827E0CD3-B72D-47B6-A68D-7590B98EB39B}
 	EndGlobalSection
 EndGlobal

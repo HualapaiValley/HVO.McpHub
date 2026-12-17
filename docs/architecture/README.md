@@ -5,3 +5,5 @@ The Hub serves Streamable HTTP MCP backed by Keycloak OAuth 2.1. Tools declare t
 The planned Alexa relay forwards traffic to `HVO.Gateway.Alexa`, a separate entry point from MCP.
 
 [Weather provider and private operations](weather-provider.md) documents the provider registration, health, diagnostics, and tool contracts.
+
+[Blue Iris camera provider](cameras-provider.md) documents the scoped camera tools, session lifecycle, and allowlist checks.

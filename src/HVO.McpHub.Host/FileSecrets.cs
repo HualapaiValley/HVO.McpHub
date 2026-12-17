@@ -9,11 +9,22 @@ internal static class FileSecrets
         IReadOnlyDictionary<string, string>? fileSettings = null)
     {
         const string suffix = "_FILE";
-        var files = (environment ?? Environment.GetEnvironmentVariables()).Cast<DictionaryEntry>()
+        var mappedStems = new HashSet<string>(fileSettings?.Values ?? [], StringComparer.OrdinalIgnoreCase);
+        var files = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var overrides = (environment ?? Environment.GetEnvironmentVariables()).Cast<DictionaryEntry>()
             .Where(entry => ((string)entry.Key).EndsWith(suffix, StringComparison.Ordinal))
             .Select(entry => (Stem: ((string)entry.Key)[..^suffix.Length], Path: (string)entry.Value!))
-            .Where(entry => entry.Stem.Contains("__", StringComparison.Ordinal))
-            .ToDictionary(entry => entry.Stem, entry => entry.Path);
+            .Where(entry => entry.Stem.Contains("__", StringComparison.Ordinal));
+
+        foreach (var (stem, path) in overrides)
+        {
+            // Mapped file settings also accept the environment section spelling __FILE.
+            var key = stem.EndsWith('_') && mappedStems.Contains(stem[..^1]) ? stem[..^1] : stem;
+            if (!files.TryAdd(key, path))
+            {
+                throw new InvalidOperationException("File secret overrides contain duplicate configuration keys.");
+            }
+        }
 
         foreach (var (setting, stem) in fileSettings ?? new Dictionary<string, string>())
         {
@@ -23,17 +34,33 @@ internal static class FileSecrets
             }
         }
 
+        var inlineCameraKeys = new[] { "Providers:Cameras:Username", "Providers:Cameras:Password" }
+            .Where(key => !string.IsNullOrEmpty(configuration[key]))
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
         ((IConfigurationBuilder)configuration).Add(
-            new FileSecretSource(configuration["Secrets:Directory"] ?? "/run/secrets", files));
+            new FileSecretSource(configuration["Secrets:Directory"] ?? "/run/secrets", files, inlineCameraKeys));
+    }
+
+    internal static string ConfigKey(string name)
+    {
+        if (name.Contains(':') || name.Split("__").Any(string.IsNullOrWhiteSpace))
+        {
+            throw new InvalidOperationException("A file secret has an invalid configuration key.");
+        }
+
+        return name.Replace("__", ConfigurationPath.KeyDelimiter, StringComparison.Ordinal);
     }
 }
 
-internal sealed class FileSecretSource(string directory, IReadOnlyDictionary<string, string> files)
+internal sealed class FileSecretSource(
+    string directory, IReadOnlyDictionary<string, string> files, IReadOnlySet<string>? inlineCameraKeys = null)
     : IConfigurationSource
 {
-    public IConfigurationProvider Build(IConfigurationBuilder builder) => new Provider(directory, files);
+    public IConfigurationProvider Build(IConfigurationBuilder builder) => new Provider(directory, files, inlineCameraKeys);
 
-    private sealed class Provider(string directory, IReadOnlyDictionary<string, string> files) : ConfigurationProvider
+    private sealed class Provider(
+        string directory, IReadOnlyDictionary<string, string> files, IReadOnlySet<string>? inlineCameraKeys) : ConfigurationProvider
     {
         public override void Load()
         {
@@ -50,7 +77,9 @@ internal sealed class FileSecretSource(string directory, IReadOnlyDictionary<str
                 {
                     foreach (var entry in root.EnumerateFileSystemInfos())
                     {
-                        if (!values.TryAdd(ConfigKey(entry.Name), ReadFile(entry)))
+                        var key = FileSecrets.ConfigKey(entry.Name);
+                        RejectCameraConflict(key);
+                        if (!values.TryAdd(key, ReadFile(entry)))
                         {
                             throw new InvalidOperationException("The secrets directory contains duplicate configuration keys.");
                         }
@@ -64,7 +93,8 @@ internal sealed class FileSecretSource(string directory, IReadOnlyDictionary<str
                 var overrides = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 foreach (var (name, path) in files)
                 {
-                    var key = ConfigKey(name);
+                    var key = FileSecrets.ConfigKey(name);
+                    RejectCameraConflict(key);
                     if (!overrides.Add(key))
                     {
                         throw new InvalidOperationException("File secret overrides contain duplicate configuration keys.");
@@ -91,14 +121,12 @@ internal sealed class FileSecretSource(string directory, IReadOnlyDictionary<str
             }
         }
 
-        private static string ConfigKey(string name)
+        private void RejectCameraConflict(string key)
         {
-            if (name.Contains(':') || name.Split("__").Any(string.IsNullOrWhiteSpace))
+            if (inlineCameraKeys?.Contains(key) == true)
             {
-                throw new InvalidOperationException("A file secret has an invalid configuration key.");
+                throw new InvalidOperationException("Configure either an inline or a file-backed value for each camera credential.");
             }
-
-            return name.Replace("__", ConfigurationPath.KeyDelimiter, StringComparison.Ordinal);
         }
 
         private static string ReadFile(FileSystemInfo file)
