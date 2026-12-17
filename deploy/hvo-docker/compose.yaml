@@ -1,0 +1,47 @@
+services:
+  mcphub:
+    image: "${MCPHUB_IMAGE:-hvo-mcphub:local}"
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+      args:
+        APP_VERSION: "${MCPHUB_APP_VERSION:-0.0.0-dev}"
+        VCS_REF: "${MCPHUB_VCS_REF:-unknown}"
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: ["/tmp:size=16m,noexec,nosuid,nodev"]
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    ports:
+      - "${MCPHUB_PRIVATE_BIND:-127.0.0.1}:${MCPHUB_PRIVATE_PORT:-8080}:8080"
+      - "${MCPHUB_PUBLIC_BIND:-127.0.0.1}:${MCPHUB_PUBLIC_PORT:-8443}:8443"
+    volumes:
+      - "${MCPHUB_SECRETS_DIR:-./secrets}:/run/secrets:ro"
+    environment:
+      Listeners__BindAddress: "0.0.0.0"
+      Listeners__PrivatePort: "8080"
+      Listeners__PublicPort: "8443"
+      Auth__Authority: "${MCPHUB_AUTH_AUTHORITY:-https://auth.example/realms/hub}"
+      Auth__Audience: "${MCPHUB_AUTH_AUDIENCE:-https://mcp.example/mcp}"
+      Auth__PublicResourceMetadataUrl: "${MCPHUB_AUTH_METADATA_URL:-https://mcp.example/.well-known/oauth-protected-resource/mcp}"
+      Auth__RequireHttpsMetadata: "true"
+      Auth__AllowedOrigins__0:
+      Providers__Weather__Enabled: "${MCPHUB_WEATHER_ENABLED:-false}"
+      Providers__Weather__BaseUrl: "${MCPHUB_WEATHER_BASE_URL:-https://weather.example}"
+      Providers__Weather__TimeoutSeconds: "${MCPHUB_WEATHER_TIMEOUT_SECONDS:-10}"
+      Providers__Cameras__Enabled: "${MCPHUB_CAMERAS_ENABLED:-false}"
+      Providers__Cameras__BaseUrl: "${MCPHUB_CAMERAS_BASE_URL:-https://cameras.example}"
+      Providers__Cameras__AllowedCameras__0:
+      Providers__Cameras__RequireNonAdminUser: "true"
+      Providers__Cameras__TimeoutSeconds: "${MCPHUB_CAMERAS_TIMEOUT_SECONDS:-10}"
+      Providers__Cameras__MaxWidth: "${MCPHUB_CAMERAS_MAX_WIDTH:-1280}"
+      Providers__Cameras__MaxQuality: "${MCPHUB_CAMERAS_MAX_QUALITY:-85}"
+      Providers__Cameras__MaxImageBytes: "${MCPHUB_CAMERAS_MAX_IMAGE_BYTES:-2097152}"
+      Providers__Cameras__MaxAlertLimit: "${MCPHUB_CAMERAS_MAX_ALERT_LIMIT:-25}"
+      Providers__Cameras__AuthFailureCooldownSeconds: "${MCPHUB_CAMERAS_AUTH_FAILURE_COOLDOWN_SECONDS:-30}"
+      Providers__Roof__AllowControl: "false"

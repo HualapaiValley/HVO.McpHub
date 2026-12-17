@@ -17,6 +17,10 @@
 **/*.env
 **/.env-handoff
 **/secrets
+**/Diagnostics__ApiKey
+**/Providers__Cameras__Username
+**/Providers__Cameras__Password
+**/Providers__Weather__ApiKey
 **/secrets.json
 **/secrets.yml
 **/secrets.yaml

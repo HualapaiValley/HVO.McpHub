@@ -13,7 +13,7 @@ HVO.McpHub is the .NET 10 Model Context Protocol (MCP) hub for the Hualapai Vall
 | `tests/HVO.McpHub.UnitTests` | Unit tests and in-process health checks |
 | `tests/HVO.McpHub.IntegrationTests` | Streamable HTTP, authentication, and loopback downstream tests |
 | `infra/` | Keycloak and Alexa relay infrastructure notes |
-| `deploy/hvo-docker/` | HVO deployment notes |
+| `deploy/hvo-docker/` | Beta 1 Compose stack, operator runbook, and container security rehearsal |
 | `docs/architecture/` | Planned system boundaries |
 
 ## Local build and test
@@ -29,6 +29,12 @@ dotnet test --no-build -c Release --filter "Category!=Live&TestCategory!=Live"
 To start the local host, run `dotnet run --project src/HVO.McpHub.Host --no-restore` and use the loopback URL printed by Kestrel to request `/health/live` or `/health/ready`.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for dependency updates and review requirements.
+
+## Beta 1 containers
+
+The root Dockerfile builds the Hub for Linux AMD64 and ARM64 using the pinned .NET SDK and a non-root chiseled runtime. The Compose stack publishes both listeners to loopback by default and supplies secrets through a read-only mount. Docker runs the built-in `--healthcheck` command against the private `/health/live` endpoint.
+
+See the [Docker deployment runbook](deploy/hvo-docker/README.md) for setup, verification, and rollback.
 
 ## Weather provider configuration
 

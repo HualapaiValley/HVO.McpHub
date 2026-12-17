@@ -429,6 +429,7 @@ FodyWeavers.xsd
 .env
 .env.*
 !/infra/keycloak/rehearsal/.env.example
+!/deploy/hvo-docker/.env.example
 .env-handoff/
 *.db
 *.db-*
