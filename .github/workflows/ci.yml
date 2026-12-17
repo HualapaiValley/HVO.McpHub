@@ -22,3 +22,7 @@ jobs:
       - run: dotnet restore --locked-mode
       - run: dotnet build --no-restore -c Release
       - run: dotnet test --no-build -c Release --filter "Category!=Live&TestCategory!=Live"
+      - name: Check the rehearsal runner without containers
+        run: |
+          python3 -I -m unittest discover -s infra/keycloak/rehearsal -v
+          bash -n infra/keycloak/rehearsal/run-rehearsal.sh

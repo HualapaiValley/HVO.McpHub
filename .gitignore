@@ -428,6 +428,7 @@ FodyWeavers.xsd
 # HVO MCP Hub local data and secrets
 .env
 .env.*
+!/infra/keycloak/rehearsal/.env.example
 .env-handoff/
 *.db
 *.db-*
