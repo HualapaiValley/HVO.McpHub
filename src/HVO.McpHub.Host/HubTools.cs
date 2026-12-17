@@ -15,11 +15,11 @@ internal static class HubTools
     public const string ServiceName = "HVO.McpHub";
     public static string ServiceVersion { get; } = typeof(HubTools).Assembly.GetName().Version!.ToString();
 
-    public static void AddHubTools(this IServiceCollection services)
+    public static IMcpServerBuilder AddHubTools(this IServiceCollection services)
     {
         services.AddSingleton(new ToolScopeRequirement(IdentityToolName, HvoScopes.WeatherRead));
         services.AddSingleton<ToolAuthorization>();
-        services.AddMcpServer(options =>
+        return services.AddMcpServer(options =>
             {
                 options.ServerInfo = new Implementation { Name = ServiceName, Version = ServiceVersion };
             })
@@ -54,6 +54,8 @@ internal sealed class ToolAuthorization(
 {
     internal static readonly EventId AuditEvent = new(1001, "McpToolAuthorization");
 
+    internal static readonly EventId OutcomeEvent = new(1002, "McpToolOutcome");
+
     private readonly Dictionary<string, ToolScopeRequirement> _requirements =
         requirements.ToDictionary(requirement => requirement.ToolName, StringComparer.Ordinal);
 
@@ -68,7 +70,7 @@ internal sealed class ToolAuthorization(
         }
     }
 
-    public ValueTask<CallToolResult> Authorize(
+    public async ValueTask<CallToolResult> Authorize(
         RequestContext<CallToolRequestParams> context,
         McpRequestHandler<CallToolRequestParams, CallToolResult> next,
         CancellationToken cancellationToken)
@@ -80,24 +82,27 @@ internal sealed class ToolAuthorization(
         var allowed = user?.Identity?.IsAuthenticated == true &&
             requirement is not null && requirement.Scopes.All(scopes.Contains);
 
+        var caller = SensitiveLogValues.Identifier(CallerClaims.ClientId(user) ?? user?.FindFirstValue("sub"));
+        var tool = SensitiveLogValues.Identifier(toolName);
+        var trace = Activity.Current?.TraceId.ToString() ?? accessor.HttpContext?.TraceIdentifier;
         logger.LogInformation(AuditEvent,
             "MCP tool authorization {Decision} for {Caller} on {ToolName} requiring {RequiredScopes} with trace {TraceId}",
             allowed ? "allow" : "deny",
-            SensitiveLogValues.Identifier(CallerClaims.ClientId(user) ?? user?.FindFirstValue("sub")),
-            SensitiveLogValues.Identifier(toolName),
-            requirement is null ? "" : string.Join(' ', requirement.Scopes),
-            Activity.Current?.TraceId.ToString() ?? accessor.HttpContext?.TraceIdentifier);
+            caller, tool, requirement is null ? "" : string.Join(' ', requirement.Scopes), trace);
 
         if (allowed)
         {
-            return next(context, cancellationToken);
+            var result = await next(context, cancellationToken);
+            logger.LogInformation(OutcomeEvent, "MCP tool outcome {Outcome} for {Caller} on {ToolName} with trace {TraceId}",
+                result.IsError == true ? "error" : "success", caller, tool, trace);
+            return result;
         }
 
-        return ValueTask.FromResult(new CallToolResult
+        return new CallToolResult
         {
             IsError = true,
             Content = [new TextContentBlock { Text = "insufficient_scope" }]
-        });
+        };
     }
 }
 

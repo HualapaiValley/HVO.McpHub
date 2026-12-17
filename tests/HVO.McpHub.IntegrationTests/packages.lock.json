@@ -418,16 +418,6 @@
           "Microsoft.TestPlatform.ObjectModel": "18.13.0"
         }
       },
-      "ModelContextProtocol": {
-        "type": "Transitive",
-        "resolved": "2.4.1",
-        "contentHash": "12asNu6jYqePI7hYq6JaH4NkUhaX4PCYRPEzCTI7wb70NR85wTSlsVqyJVZ1meXgRyrliricRro9p4+QN9srMQ==",
-        "dependencies": {
-          "Microsoft.Extensions.Caching.Abstractions": "10.0.14",
-          "Microsoft.Extensions.Hosting.Abstractions": "10.0.14",
-          "ModelContextProtocol.Core": "[2.4.1]"
-        }
-      },
       "ModelContextProtocol.Core": {
         "type": "Transitive",
         "resolved": "2.4.1",
@@ -489,8 +479,16 @@
         "type": "Project",
         "dependencies": {
           "HVO.McpHub.Abstractions": "[1.0.0, )",
+          "HVO.McpHub.Provider.Weather": "[1.0.0, )",
           "Microsoft.AspNetCore.Authentication.JwtBearer": "[10.0.16, )",
           "ModelContextProtocol.AspNetCore": "[2.4.1, )"
+        }
+      },
+      "hvo.mcphub.provider.weather": {
+        "type": "Project",
+        "dependencies": {
+          "HVO.McpHub.Abstractions": "[1.0.0, )",
+          "ModelContextProtocol": "[2.4.1, )"
         }
       },
       "Microsoft.AspNetCore.Authentication.JwtBearer": {
@@ -507,6 +505,17 @@
         "requested": "[10.0.16, )",
         "resolved": "10.0.16",
         "contentHash": "RwBTKBhOWE9vu8iX9RQPoEooRSaBwGdQMK+fRRjzan21cmjstnitC5d31xmxzdtXnpxXSFVhw1GZFOIo7NTHkA=="
+      },
+      "ModelContextProtocol": {
+        "type": "CentralTransitive",
+        "requested": "[2.4.1, )",
+        "resolved": "2.4.1",
+        "contentHash": "12asNu6jYqePI7hYq6JaH4NkUhaX4PCYRPEzCTI7wb70NR85wTSlsVqyJVZ1meXgRyrliricRro9p4+QN9srMQ==",
+        "dependencies": {
+          "Microsoft.Extensions.Caching.Abstractions": "10.0.14",
+          "Microsoft.Extensions.Hosting.Abstractions": "10.0.14",
+          "ModelContextProtocol.Core": "[2.4.1]"
+        }
       },
       "ModelContextProtocol.AspNetCore": {
         "type": "CentralTransitive",
