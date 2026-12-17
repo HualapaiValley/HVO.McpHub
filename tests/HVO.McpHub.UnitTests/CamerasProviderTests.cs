@@ -241,6 +241,38 @@ public sealed class CamerasProviderTests
         Assert.Equal(2, iris.Authentications);
     }
 
+    [Fact]
+    public async Task CancellationAfterSuccessfulLoginPreservesTheSessionForTheNextCaller()
+    {
+        using var caller = new CancellationTokenSource();
+        var session = SyntheticValue();
+        var requests = 0;
+        using var iris = new IrisFixture(EnabledOptions(), session, SyntheticValue(), (_, _) =>
+        {
+            requests++;
+            return JsonResponse("""{"result":"success","data":[]}""");
+        })
+        {
+            AuthenticationResponse = _ => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new CancelOnDisposeContent(
+                    JsonSerializer.Serialize(new { result = "success", session, data = new { admin = false } }),
+                    caller.Cancel)
+            })
+        };
+        await using (var client = iris.CreateClient(new TestClock()))
+        {
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => client.ListAsync(caller.Token));
+            Assert.Equal(0, requests);
+            Assert.Empty(await client.ListAsync(default));
+            Assert.Equal(1, requests);
+            Assert.Equal(1, iris.Challenges);
+            Assert.Equal(1, iris.Authentications);
+        }
+
+        Assert.Equal(1, iris.Logouts);
+    }
+
     [Theory]
     [InlineData("timeout", "upstream_unavailable")]
     [InlineData("transport", "upstream_unavailable")]
@@ -650,6 +682,19 @@ public sealed class CamerasProviderTests
     {
         content.Headers.ContentType = new MediaTypeHeaderValue(type);
         return new HttpResponseMessage(HttpStatusCode.OK) { Content = content };
+    }
+
+    // The login response is disposed after its JSON has been parsed.
+    private sealed class CancelOnDisposeContent(string json, Action cancel) : StringContent(json, Encoding.UTF8, "application/json")
+    {
+        protected override void Dispose(bool disposing)
+        {
+            base.Dispose(disposing);
+            if (disposing)
+            {
+                cancel();
+            }
+        }
     }
 
     private sealed class StreamingBody(byte[] bytes) : HttpContent

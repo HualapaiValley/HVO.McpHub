@@ -34,16 +34,12 @@ internal static class FileSecrets
             }
         }
 
-        foreach (var stem in files.Keys)
-        {
-            if (!string.IsNullOrEmpty(configuration[ConfigKey(stem)]))
-            {
-                throw new InvalidOperationException("Configure either an inline secret or a file selector for each credential.");
-            }
-        }
+        var inlineCameraKeys = new[] { "Providers:Cameras:Username", "Providers:Cameras:Password" }
+            .Where(key => !string.IsNullOrEmpty(configuration[key]))
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
         ((IConfigurationBuilder)configuration).Add(
-            new FileSecretSource(configuration["Secrets:Directory"] ?? "/run/secrets", files));
+            new FileSecretSource(configuration["Secrets:Directory"] ?? "/run/secrets", files, inlineCameraKeys));
     }
 
     internal static string ConfigKey(string name)
@@ -57,12 +53,14 @@ internal static class FileSecrets
     }
 }
 
-internal sealed class FileSecretSource(string directory, IReadOnlyDictionary<string, string> files)
+internal sealed class FileSecretSource(
+    string directory, IReadOnlyDictionary<string, string> files, IReadOnlySet<string>? inlineCameraKeys = null)
     : IConfigurationSource
 {
-    public IConfigurationProvider Build(IConfigurationBuilder builder) => new Provider(directory, files);
+    public IConfigurationProvider Build(IConfigurationBuilder builder) => new Provider(directory, files, inlineCameraKeys);
 
-    private sealed class Provider(string directory, IReadOnlyDictionary<string, string> files) : ConfigurationProvider
+    private sealed class Provider(
+        string directory, IReadOnlyDictionary<string, string> files, IReadOnlySet<string>? inlineCameraKeys) : ConfigurationProvider
     {
         public override void Load()
         {
@@ -79,7 +77,9 @@ internal sealed class FileSecretSource(string directory, IReadOnlyDictionary<str
                 {
                     foreach (var entry in root.EnumerateFileSystemInfos())
                     {
-                        if (!values.TryAdd(FileSecrets.ConfigKey(entry.Name), ReadFile(entry)))
+                        var key = FileSecrets.ConfigKey(entry.Name);
+                        RejectCameraConflict(key);
+                        if (!values.TryAdd(key, ReadFile(entry)))
                         {
                             throw new InvalidOperationException("The secrets directory contains duplicate configuration keys.");
                         }
@@ -94,6 +94,7 @@ internal sealed class FileSecretSource(string directory, IReadOnlyDictionary<str
                 foreach (var (name, path) in files)
                 {
                     var key = FileSecrets.ConfigKey(name);
+                    RejectCameraConflict(key);
                     if (!overrides.Add(key))
                     {
                         throw new InvalidOperationException("File secret overrides contain duplicate configuration keys.");
@@ -117,6 +118,14 @@ internal sealed class FileSecretSource(string directory, IReadOnlyDictionary<str
             {
                 // File exceptions can include filenames and directory layout.
                 throw new InvalidOperationException("The file secret configuration could not be read.");
+            }
+        }
+
+        private void RejectCameraConflict(string key)
+        {
+            if (inlineCameraKeys?.Contains(key) == true)
+            {
+                throw new InvalidOperationException("Configure either an inline or a file-backed value for each camera credential.");
             }
         }
 

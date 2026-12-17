@@ -258,6 +258,8 @@ internal sealed class BlueIrisCameraClient(IHttpClientFactory clients, IOptions<
             for (var attempt = 0; ; attempt++)
             {
                 var session = await GetSessionAsync(client, deadline.Token);
+                // The login outcome is settled and any validated session is available for reuse.
+                deadline.Token.ThrowIfCancellationRequested();
                 try
                 {
                     var result = await operation(client, session, deadline.Token);
@@ -338,7 +340,6 @@ internal sealed class BlueIrisCameraClient(IHttpClientFactory clients, IOptions<
                 submitted = true;
                 var login = await PostJsonAsync(client,
                     new { cmd = "login", session = challenge.Session, response = digest }, cancellationToken);
-                cancellationToken.ThrowIfCancellationRequested();
                 if (login.Result != "success")
                 {
                     if (login.Result == "fail")

@@ -34,6 +34,10 @@ public sealed partial class HubSecurityTests
         {
             await File.WriteAllTextAsync(Path.Combine(secrets.FullName, "camera-user"), iris.Username + "\r\n");
             await File.WriteAllTextAsync(Path.Combine(secrets.FullName, "camera-secret"), iris.Password + "\n");
+            await File.WriteAllTextAsync(Path.Combine(secrets.FullName, "Providers__Cameras__Username"),
+                Convert.ToHexString(RandomNumberGenerator.GetBytes(16)));
+            await File.WriteAllTextAsync(Path.Combine(secrets.FullName, "Providers__Cameras__Password"),
+                Convert.ToHexString(RandomNumberGenerator.GetBytes(16)));
         }
 
         await using var app = CreateKestrelApp(secrets.FullName, builder =>
@@ -224,22 +228,25 @@ public sealed partial class HubSecurityTests
     }
 
     [Theory]
-    [InlineData("Providers:Cameras:Username", null)]
+    [InlineData("Providers:Cameras:Username", "config")]
     [InlineData("Providers:Cameras:Username", "_FILE")]
     [InlineData("Providers:Cameras:Username", "__FILE")]
-    [InlineData("Providers:Cameras:Password", null)]
+    [InlineData("Providers:Cameras:Username", "convention")]
+    [InlineData("Providers:Cameras:Password", "config")]
     [InlineData("Providers:Cameras:Password", "_FILE")]
     [InlineData("Providers:Cameras:Password", "__FILE")]
-    [InlineData("Providers:Weather:ApiKey", null)]
-    public void InlineSecretsConflictWithFileSelectors(string key, string? suffix)
+    [InlineData("Providers:Cameras:Password", "convention")]
+    public void InlineCameraCredentialsConflictWithFileBackedValues(string key, string source)
     {
         using var secrets = new TestDirectory("mcp-conflicting-secrets-");
-        var selector = Path.Combine(secrets.FullName, "credential");
+        var stem = key.Replace(":", "__", StringComparison.Ordinal);
+        var fileName = source == "convention" ? stem.ToUpperInvariant() : "camera-secret-fixture";
+        var selector = Path.Combine(secrets.FullName, fileName);
         var inlineValue = Convert.ToHexString(RandomNumberGenerator.GetBytes(16));
         var fileValue = Convert.ToHexString(RandomNumberGenerator.GetBytes(16));
         File.WriteAllText(selector, fileValue);
 
-        var variable = suffix is null ? null : key.Replace(":", "__", StringComparison.Ordinal) + suffix;
+        var variable = source is "_FILE" or "__FILE" ? stem + source : null;
         var previous = variable is null ? null : Environment.GetEnvironmentVariable(variable);
         try
         {
@@ -251,13 +258,13 @@ public sealed partial class HubSecurityTests
             var error = Assert.Throws<InvalidOperationException>(() => CreateKestrelApp(secrets.FullName, builder =>
             {
                 builder.Configuration[key] = inlineValue;
-                if (variable is null)
+                if (source == "config")
                 {
                     builder.Configuration[key + "File"] = selector;
                 }
             }));
-            Assert.Contains("either an inline secret or a file selector", error.Message);
-            AssertNoValues([error.ToString()], inlineValue, fileValue, selector, secrets.FullName);
+            Assert.Contains("either an inline or a file-backed value", error.Message);
+            AssertNoValues([error.ToString()], inlineValue, fileValue, selector, secrets.FullName, fileName);
         }
         finally
         {

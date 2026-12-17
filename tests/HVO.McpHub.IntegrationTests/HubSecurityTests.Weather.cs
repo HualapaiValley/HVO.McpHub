@@ -30,6 +30,7 @@ public sealed partial class HubSecurityTests
     public async Task WeatherToolsAuthenticateAndAuthorizeBeforeCallingUpstream(string keySource)
     {
         var key = keySource == "omitted" ? null : Convert.ToHexString(RandomNumberGenerator.GetBytes(16));
+        var inlineKey = keySource == "file" ? Convert.ToHexString(RandomNumberGenerator.GetBytes(16)) : key;
         var requests = new ConcurrentQueue<(string Path, string Query, string? Key)>();
         await using var upstream = await StartLoopbackUpstream(async context =>
         {
@@ -68,13 +69,10 @@ public sealed partial class HubSecurityTests
         await using var app = CreateKestrelApp(secrets.FullName, builder =>
         {
             ConfigureWeather(builder, upstream);
+            builder.Configuration["Providers:Weather:ApiKey"] = inlineKey;
             if (keySource == "file")
             {
                 builder.Configuration["Providers:Weather:ApiKeyFile"] = fileName;
-            }
-            else if (keySource == "inline")
-            {
-                builder.Configuration["Providers:Weather:ApiKey"] = key;
             }
         });
         await app.StartAsync();
@@ -131,7 +129,7 @@ public sealed partial class HubSecurityTests
         Assert.All(denied.Concat(outcomes), fields =>
             Assert.Equal(KeycloakFixture.Caller, fields.GetProperty("Caller").GetString()));
         Assert.All(outcomes, fields => Assert.Equal("success", fields.GetProperty("Outcome").GetString()));
-        AssertNoValues(logs.Lines, key, token, deniedToken);
+        AssertNoValues(logs.Lines, key, inlineKey, token, deniedToken);
     }
 
     [Fact]

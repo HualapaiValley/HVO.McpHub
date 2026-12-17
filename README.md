@@ -41,13 +41,13 @@ Set these values under `Providers:Weather`. Environment variables use the
 | `BaseUrl` | Unset | Required when enabled. Absolute HTTP(S) URL with an optional base path. User information, query strings, and fragments are rejected. |
 | `TimeoutSeconds` | `10` | End-to-end tool request deadline, from 1 to 60 seconds. |
 | `ApiKey` | Unset | Optional downstream `X-Api-Key`. Supply through the secret store. |
-| `ApiKeyFile` | Unset | Optional filename or absolute path selecting a direct regular file in `Secrets:Directory` (default `/run/secrets`). Requires `ApiKey` to be unset or empty. |
+| `ApiKeyFile` | Unset | Optional filename or absolute path selecting a direct regular file in `Secrets:Directory` (default `/run/secrets`). Overrides the inline value. |
 
 Filename-based secret loading also supports `Providers__Weather__ApiKey` in the
 secrets directory or the existing `Providers__Weather__ApiKey_FILE` environment
-override. Choose a single explicit file selector and leave the inline key unset
-or empty. Without a key the provider omits `X-Api-Key`. Weather rejects redirects
-and caps successful response bodies at 256 KiB.
+override. Choose a single explicit file selector. Without a key the provider
+omits `X-Api-Key`. Weather rejects redirects and caps successful response bodies
+at 256 KiB.
 
 See the [Weather tools and private operations contract](docs/architecture/weather-provider.md).
 
@@ -75,7 +75,10 @@ The secrets directory can also contain files named
 `Providers__Cameras__Username` and `Providers__Cameras__Password`. Select a file
 through configuration or an environment override such as
 `Providers__Cameras__Password_FILE` (also accepts `Providers__Cameras__Password__FILE`).
-Use one explicit file selector per credential and leave the corresponding inline
-value unset or empty. Startup rejects conflicting sources.
+Use either an inline value or a file-backed value for each camera credential.
+Startup rejects any non-empty inline value paired with a file selector or a
+convention-named secret file for the same credential. With file-backed
+configuration, a single explicit selector takes precedence over the
+convention-named file.
 
 See the [camera tool contracts and private health behavior](docs/architecture/cameras-provider.md).

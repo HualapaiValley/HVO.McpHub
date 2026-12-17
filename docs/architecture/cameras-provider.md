@@ -32,10 +32,11 @@ check. For an ambiguous `clipstats` failure, a successful `camlist` confirms
 the session is still valid and the tool returns `not_found`.
 
 The client uses the Blue Iris 6.1.x two-step session challenge and serializes
-login attempts. Use either an inline value or one explicit file selector per
-credential. Startup rejects a non-empty inline value combined with a
-configuration or environment file selector for that credential. The default
-account policy requires an explicit non-admin response.
+login attempts. Use either an inline value or a file-backed value per
+credential. Startup rejects a non-empty inline value combined with an explicit
+file selector or a convention-named secret file for the same credential.
+A single explicit file selector takes precedence over the convention-named
+file. The default account policy requires an explicit non-admin response.
 
 Rejected credentials or account privileges and indeterminate credential
 submissions start a cooldown. A tool can refresh an expired session once
