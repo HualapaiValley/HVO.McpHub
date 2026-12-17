@@ -5,52 +5,95 @@ using Microsoft.Extensions.Logging.Console;
 
 namespace HVO.McpHub.Host;
 
-internal sealed partial class SensitiveLogValues(IConfiguration configuration, IHttpContextAccessor accessor)
+internal sealed partial class SensitiveLogValues(DiagnosticsApiKey diagnostics, IHttpContextAccessor accessor)
 {
-    private const string Redacted = "[REDACTED]";
+    internal const string Redacted = "[REDACTED]";
 
-    public string Identifier(string? value) => value switch
+    private static readonly HashSet<string> SensitiveNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "authorization", "apikey", "clientsecret", "password", "bearer", "token", "accesstoken", "refreshtoken"
+    };
+
+    public static string Identifier(string? value) => value switch
     {
         null or "" => "(none)",
         _ when value.Length <= 128 && value.All(character =>
-            char.IsAsciiLetterOrDigit(character) || character is '-' or '_' or '.' or ':') => Redact(value),
+            char.IsAsciiLetterOrDigit(character) || character is '-' or '_' or '.' or ':') => value,
         _ => Redacted
     };
 
-    public string Redact(string value, IEnumerable<string>? additionalSecrets = null)
+    public string Redact(string value, IEnumerable<string>? additionalSecrets = null, bool includeRequestSecrets = true)
     {
-        var headers = accessor.HttpContext?.Request.Headers;
-        var authorization = headers?.Authorization.ToString();
-        var bearer = authorization?.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase) == true
-            ? authorization["Bearer ".Length..]
-            : null;
-
-        string?[] knownSecrets =
-        [
-            configuration["Diagnostics:ApiKey"], headers?["X-Api-Key"].ToString(), authorization, bearer,
-            .. additionalSecrets ?? []
-        ];
-        foreach (var secret in knownSecrets.Where(secret => !string.IsNullOrEmpty(secret))
-            .OrderByDescending(secret => secret!.Length))
+        var secrets = new List<string>();
+        if (diagnostics.ConfiguredValue is { } configured)
         {
-            value = value.Replace(secret!, Redacted, StringComparison.Ordinal);
+            secrets.Add(configured);
+        }
+
+        if (includeRequestSecrets && accessor.HttpContext is { } context)
+        {
+            foreach (var authorization in context.Request.Headers.Authorization)
+            {
+                if (authorization is not null && authorization.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase))
+                {
+                    AddRequestValue(secrets, authorization["Bearer ".Length..].Trim());
+                }
+            }
+
+            if (string.Equals(context.Request.Path.Value?.TrimEnd('/'), HubApplication.DiagnosticsPath, StringComparison.OrdinalIgnoreCase))
+            {
+                foreach (var apiKey in context.Request.Headers["X-Api-Key"])
+                {
+                    AddRequestValue(secrets, apiKey);
+                }
+            }
+        }
+
+        if (additionalSecrets is not null)
+        {
+            secrets.AddRange(additionalSecrets.Where(secret => secret.Length > 0));
+        }
+
+        foreach (var secret in secrets.OrderByDescending(secret => secret.Length))
+        {
+            value = value.Replace(secret, Redacted, StringComparison.Ordinal);
         }
 
         value = LabeledSecret().Replace(value, match => match.Groups[1].Value + Redacted);
         return Token().Replace(value, Redacted);
     }
 
-    public static bool IsSensitiveProperty(string name) => SensitiveName().IsMatch(name);
+    private static void AddRequestValue(List<string> secrets, string? value)
+    {
+        if (value is { Length: >= DiagnosticsApiKey.MinimumLength })
+        {
+            secrets.Add(value);
+        }
+    }
 
-    [GeneratedRegex(@"^(authorization|x[-_]?api[-_]?key|api[-_]?key|client[-_]?secret|password|bearer|access[-_]?token|refresh[-_]?token)$",
-        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
-    private static partial Regex SensitiveName();
+    public static bool IsSensitiveProperty(string name)
+    {
+        var segments = PropertySeparator().Split(name);
+        for (var index = 0; index < segments.Length; index++)
+        {
+            if (SensitiveNames.Contains(segments[index]) ||
+                (index > 0 && SensitiveNames.Contains(segments[index - 1] + segments[index])))
+            {
+                return true;
+            }
+        }
 
-    [GeneratedRegex("""((?:authorization|x[-_]?api[-_]?key|api[-_]?key|client[-_]?secret|password|access[-_]?token|refresh[-_]?token)["']?\s*[:=]\s*)(?:(?:Bearer|Basic)\s+)?(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s&,;\]}]+)""",
+        return false;
+    }
+
+    [GeneratedRegex(@"[:./_-]+", RegexOptions.CultureInvariant)]
+    private static partial Regex PropertySeparator();
+
+    [GeneratedRegex("""((?:authorization|x[-_]?api[-_]?key|api[-_]?key|client[-_]?secret|password|access[-_]?token|refresh[-_]?token|token)["']?\s*[:=]\s*)(?:(?:Bearer|Basic)\s+)?(?:\[REDACTED\]|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s&,;\]}]+)""",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.NonBacktracking)]
     private static partial Regex LabeledSecret();
 
-    [GeneratedRegex(@"\bBearer\s+[^\s,;""'\]}]+|\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*",
+    [GeneratedRegex(@"\bBearer\s+(?:\[REDACTED\]|[^\s,;""'\]}]+)|\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex Token();
 }
@@ -67,21 +110,23 @@ internal sealed class RedactedConsoleFormatter(SensitiveLogValues redaction) : C
             .OfType<string>()
             .ToArray();
 
-        var fields = new Dictionary<string, string?>(StringComparer.Ordinal);
+        // Audit state contains only vetted identifiers and server-generated values.
+        var isToolAudit = entry.Category == typeof(ToolAuthorization).FullName && entry.EventId == ToolAuthorization.AuditEvent;
+        var fields = new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (var (key, value) in properties)
         {
-            fields[redaction.Redact(key, secrets)] = SensitiveLogValues.IsSensitiveProperty(key)
-                ? "[REDACTED]"
-                : redaction.Redact(value?.ToString() ?? "", secrets);
+            fields[key] = SensitiveLogValues.IsSensitiveProperty(key)
+                ? SensitiveLogValues.Redacted
+                : redaction.Redact(value?.ToString() ?? "", secrets, includeRequestSecrets: !isToolAudit);
         }
 
         writer.WriteLine(JsonSerializer.Serialize(new
         {
             timestamp = DateTimeOffset.UtcNow,
             level = entry.LogLevel.ToString(),
-            category = redaction.Redact(entry.Category, secrets),
+            category = entry.Category,
             eventId = entry.EventId.Id,
-            message = redaction.Redact(entry.Formatter(entry.State, null), secrets),
+            message = redaction.Redact(entry.Formatter(entry.State, null), secrets, includeRequestSecrets: !isToolAudit),
             exception = entry.Exception?.GetType().Name,
             fields
         }));

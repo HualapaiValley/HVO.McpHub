@@ -1,3 +1,5 @@
+using System.Collections;
+using System.Net.Sockets;
 using System.Security.Cryptography;
 using HVO.McpHub.Host;
 using Microsoft.Extensions.Configuration;
@@ -66,6 +68,50 @@ public sealed class FileSecretTests : IDisposable
         Directory.CreateSymbolicLink(alias, root.FullName);
 
         Assert.Throws<InvalidOperationException>(() => Load(alias));
+    }
+
+    [Fact]
+    public void UnrelatedPlatformFileVariablesAreIgnored()
+    {
+        var configuration = new ConfigurationManager { ["Secrets:Directory"] = _parent.FullName };
+        configuration.AddFileSecrets(new Hashtable
+        {
+            ["SSL_CERT_FILE"] = "/etc/ssl/certs/ca-certificates.crt",
+            ["AWS_WEB_IDENTITY_TOKEN_FILE"] = "/outside",
+            ["AWS_SHARED_CREDENTIALS_FILE"] = "/outside",
+            ["PIP_CONFIG_FILE"] = "/outside"
+        });
+
+        Assert.DoesNotContain(configuration.GetChildren(), section => section.Key != "Secrets");
+    }
+
+    [Fact]
+    public void ClaimedFileVariableOutsideDirectoryFailsClosed()
+    {
+        var configuration = new ConfigurationManager { ["Secrets:Directory"] = _parent.FullName };
+        Assert.Throws<InvalidOperationException>(() =>
+            configuration.AddFileSecrets(new Hashtable { ["Diagnostics__ApiKey_FILE"] = "/etc/passwd" }));
+    }
+
+    [Fact]
+    public void DirectoriesInSecretMountAreRejected()
+    {
+        _parent.CreateSubdirectory("Diagnostics__ApiKey");
+        Assert.Throws<InvalidOperationException>(() => Load(_parent.FullName));
+    }
+
+    [Fact]
+    public void UnixSocketsInSecretMountAreRejected()
+    {
+        if (!OperatingSystem.IsLinux())
+        {
+            return;
+        }
+
+        using var socket = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
+        socket.Bind(new UnixDomainSocketEndPoint(Path.Combine(_parent.FullName, "Diagnostics__ApiKey")));
+        var error = Assert.Throws<InvalidOperationException>(() => Load(_parent.FullName));
+        Assert.Contains("regular file", error.Message);
     }
 
     private static IConfiguration Load(string root, string? path = null)

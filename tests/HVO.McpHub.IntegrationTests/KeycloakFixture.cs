@@ -23,7 +23,7 @@ public sealed class KeycloakFixture : IDisposable
         services.Configure<JwtBearerOptions>(JwtBearerDefaults.AuthenticationScheme,
             options => options.BackchannelHttpHandler = new DiscoveryHandler(_rsa.ExportParameters(false)));
 
-    public string CreateToken(string? scope = HvoScopes.WeatherRead, string variant = "valid")
+    public string CreateToken(string? scope = HvoScopes.WeatherRead, string variant = "valid", params string[] scp)
     {
         var signingKey = new RsaSecurityKey(variant == "wrong signature" ? _otherRsa : _rsa) { KeyId = KeyId };
         SigningCredentials? signing = variant switch
@@ -47,6 +47,8 @@ public sealed class KeycloakFixture : IDisposable
         {
             claims.Add(new Claim("scope", scope));
         }
+
+        claims.AddRange(scp.Select(value => new Claim("scp", value)));
 
         var now = DateTime.UtcNow;
         return new JwtSecurityTokenHandler().WriteToken(new JwtSecurityToken(

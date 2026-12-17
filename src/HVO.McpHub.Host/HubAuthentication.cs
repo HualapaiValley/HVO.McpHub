@@ -10,12 +10,18 @@ internal static class HubAuthentication
 {
     public const string Policy = "McpBearer";
 
+    public static bool IsMcpEndpoint(HttpContext context) =>
+        context.GetEndpoint()?.Metadata.GetMetadata<IAuthorizeData>()?.Policy == Policy;
+
     public static void AddHubAuthentication(this IServiceCollection services)
     {
         services.AddOptions<AuthOptions>()
             .BindConfiguration("Auth")
             .Validate(options => options.IsValid(), "Configure valid absolute OAuth issuer, resource, and metadata URLs.")
+            .Validate(options => options.AllowedOrigins.All(origin => McpOriginPolicy.Normalize(origin) is not null),
+                "Auth:AllowedOrigins must contain only HTTP or HTTPS origins.")
             .ValidateOnStart();
+        services.AddSingleton<McpOriginPolicy>();
 
         services.AddAuthentication().AddJwtBearer();
         services.AddAuthorizationBuilder().AddPolicy(Policy, policy =>
@@ -52,8 +58,7 @@ internal static class HubAuthentication
                     OnMessageReceived = context =>
                     {
                         // The private diagnostics endpoint uses a separate API key.
-                        if (context.HttpContext.GetEndpoint()?.Metadata.GetMetadata<IAuthorizeData>()
-                            ?.Policy != Policy)
+                        if (!IsMcpEndpoint(context.HttpContext))
                         {
                             context.NoResult();
                         }
@@ -80,6 +85,7 @@ internal sealed class AuthOptions
     public string Audience { get; set; } = "";
     public string PublicResourceMetadataUrl { get; set; } = "";
     public bool RequireHttpsMetadata { get; set; } = true;
+    public string[] AllowedOrigins { get; set; } = [];
 
     public bool IsValid() =>
         IsWebUrl(Authority, RequireHttpsMetadata) &&
@@ -91,4 +97,41 @@ internal sealed class AuthOptions
         (uri.Scheme == Uri.UriSchemeHttps || (!requireHttps && uri.Scheme == Uri.UriSchemeHttp)) &&
         uri.UserInfo.Length == 0 && uri.Query.Length == 0 && uri.Fragment.Length == 0 &&
         !value.Any(character => char.IsWhiteSpace(character) || char.IsControl(character) || character is '"' or '\\');
+}
+
+internal sealed class McpOriginPolicy(IOptions<AuthOptions> options)
+{
+    private readonly HashSet<string> _allowed = options.Value.AllowedOrigins
+        .Select(origin => Normalize(origin)!)
+        .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+    public bool Allows(IHeaderDictionary headers)
+    {
+        if (!headers.TryGetValue(HeaderNames.Origin, out var origins))
+        {
+            return true;
+        }
+
+        return origins.Count == 1 && Normalize(origins[0]) is { } origin && _allowed.Contains(origin);
+    }
+
+    internal static string? Normalize(string? origin)
+    {
+        if (origin is null || !Uri.TryCreate(origin, UriKind.Absolute, out var uri) ||
+            (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps) ||
+            !origin.StartsWith(uri.Scheme + "://", StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        var authority = origin.AsSpan(uri.Scheme.Length + "://".Length);
+        if (authority.IsEmpty || authority.ContainsAny("/?#@\\%,") ||
+            origin.Any(character => char.IsWhiteSpace(character) || char.IsControl(character)) ||
+            !uri.IsWellFormedOriginalString())
+        {
+            return null;
+        }
+
+        return uri.GetComponents(UriComponents.SchemeAndServer, UriFormat.UriEscaped);
+    }
 }

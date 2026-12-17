@@ -2,14 +2,15 @@ using System.Net;
 using System.Security.Cryptography;
 using System.Text;
 using HVO.McpHub.Abstractions;
-using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.Extensions.Options;
 using Microsoft.Net.Http.Headers;
+using ModelContextProtocol.Server;
 
 namespace HVO.McpHub.Host;
 
 internal static class HubApplication
 {
+    public const string DiagnosticsPath = "/diagnostics";
     public const string McpPath = "/mcp";
     public const string MetadataRootPath = "/.well-known/oauth-protected-resource";
     public const string MetadataResourcePath = MetadataRootPath + McpPath;
@@ -43,19 +44,20 @@ internal static class HubApplication
 
         builder.Services.AddHubAuthentication();
         builder.Services.AddHttpContextAccessor();
+        builder.Services.AddSingleton(services =>
+            new DiagnosticsApiKey(services.GetRequiredService<IConfiguration>()["Diagnostics:ApiKey"]));
         builder.Services.AddHubTools();
 
         var app = builder.Build();
-        // Validate the tool scope registry before accepting requests.
-        app.Services.GetRequiredService<ToolAuthorization>();
-        // TestServer has no Kestrel connections and represents the private in-process listener.
-        var testServer = app.Services.GetRequiredService<IServer>().GetType().FullName
-            is "Microsoft.AspNetCore.TestHost.TestServer";
+        app.Services.GetRequiredService<ToolAuthorization>()
+            .ValidateRegistrations(app.Services.GetServices<McpServerTool>());
+        app.Services.GetRequiredService<DiagnosticsApiKey>();
+        var originPolicy = app.Services.GetRequiredService<McpOriginPolicy>();
 
         app.Use(async (context, next) =>
         {
             var listener = context.Features.Get<ListenerBoundary>();
-            if (listener == ListenerBoundary.Private || (listener is null && testServer) ||
+            if (listener == ListenerBoundary.Private ||
                 (listener == ListenerBoundary.Public &&
                     context.Request.Path.Value is McpPath or MetadataRootPath or MetadataResourcePath))
             {
@@ -66,6 +68,18 @@ internal static class HubApplication
             context.Response.StatusCode = StatusCodes.Status404NotFound;
         });
         app.UseRouting();
+        app.Use(async (context, next) =>
+        {
+            var isMcp = HubAuthentication.IsMcpEndpoint(context) ||
+                string.Equals(context.Request.Path.Value?.TrimEnd('/'), McpPath, StringComparison.OrdinalIgnoreCase);
+            if (isMcp && !originPolicy.Allows(context.Request.Headers))
+            {
+                context.Response.StatusCode = StatusCodes.Status403Forbidden;
+                return;
+            }
+
+            await next(context);
+        });
         app.UseAuthentication();
         app.UseAuthorization();
 
@@ -75,7 +89,7 @@ internal static class HubApplication
         app.MapGet("/health/live", () => Results.Ok(new { status = "live" }));
         app.MapGet("/health/ready", () => Results.Ok(new { status = "ready" }));
         app.MapGet("/health", () => Results.Ok(new { status = "ready" }));
-        app.MapGet("/diagnostics", Diagnostics);
+        app.MapGet(DiagnosticsPath, Diagnostics);
         return app;
     }
 
@@ -87,10 +101,9 @@ internal static class HubApplication
         scopes_supported = HvoScopes.AllScopes
     });
 
-    private static IResult Diagnostics(HttpContext context, IConfiguration configuration, IOptions<AuthOptions> auth)
+    private static IResult Diagnostics(HttpContext context, DiagnosticsApiKey apiKey, IOptions<AuthOptions> auth)
     {
-        var configuredKey = configuration["Diagnostics:ApiKey"];
-        if (string.IsNullOrWhiteSpace(configuredKey))
+        if (!apiKey.IsConfigured)
         {
             return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
         }
@@ -109,9 +122,7 @@ internal static class HubApplication
             presentedKey = header["Bearer ".Length..];
         }
 
-        if (presentedKey is null || !CryptographicOperations.FixedTimeEquals(
-            SHA256.HashData(Encoding.UTF8.GetBytes(configuredKey)),
-            SHA256.HashData(Encoding.UTF8.GetBytes(presentedKey))))
+        if (presentedKey is null || !apiKey.Matches(presentedKey))
         {
             return Results.Unauthorized();
         }
@@ -127,12 +138,38 @@ internal static class HubApplication
             issuer = auth.Value.Authority
         });
     }
+}
 
-    private sealed class ListenerBoundary
+internal sealed class ListenerBoundary
+{
+    private ListenerBoundary() { }
+
+    public static readonly ListenerBoundary Private = new();
+    public static readonly ListenerBoundary Public = new();
+}
+
+internal sealed class DiagnosticsApiKey
+{
+    public const int MinimumLength = 16;
+
+    private readonly byte[]? _digest;
+
+    public DiagnosticsApiKey(string? configuredValue)
     {
-        public static readonly ListenerBoundary Private = new();
-        public static readonly ListenerBoundary Public = new();
+        if (configuredValue is { Length: >= MinimumLength } && !string.IsNullOrWhiteSpace(configuredValue))
+        {
+            ConfiguredValue = configuredValue;
+            _digest = Digest(configuredValue);
+        }
     }
+
+    public bool IsConfigured => _digest is not null;
+    public string? ConfiguredValue { get; }
+
+    public bool Matches(string presentedValue) =>
+        _digest is not null && CryptographicOperations.FixedTimeEquals(_digest, Digest(presentedValue));
+
+    private static byte[] Digest(string value) => SHA256.HashData(Encoding.UTF8.GetBytes(value));
 }
 
 internal sealed class ListenerOptions

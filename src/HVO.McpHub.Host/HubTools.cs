@@ -50,11 +50,23 @@ internal static class HubTools
 internal sealed class ToolAuthorization(
     IEnumerable<ToolScopeRequirement> requirements,
     ILogger<ToolAuthorization> logger,
-    IHttpContextAccessor accessor,
-    SensitiveLogValues redaction)
+    IHttpContextAccessor accessor)
 {
+    internal static readonly EventId AuditEvent = new(1001, "McpToolAuthorization");
+
     private readonly Dictionary<string, ToolScopeRequirement> _requirements =
         requirements.ToDictionary(requirement => requirement.ToolName, StringComparer.Ordinal);
+
+    public void ValidateRegistrations(IEnumerable<McpServerTool> tools)
+    {
+        foreach (var tool in tools)
+        {
+            if (!_requirements.ContainsKey(tool.ProtocolTool.Name))
+            {
+                throw new InvalidOperationException($"MCP tool '{tool.ProtocolTool.Name}' has no scope requirement.");
+            }
+        }
+    }
 
     public ValueTask<CallToolResult> Authorize(
         RequestContext<CallToolRequestParams> context,
@@ -68,11 +80,11 @@ internal sealed class ToolAuthorization(
         var allowed = user?.Identity?.IsAuthenticated == true &&
             requirement is not null && requirement.Scopes.All(scopes.Contains);
 
-        logger.LogInformation(
+        logger.LogInformation(AuditEvent,
             "MCP tool authorization {Decision} for {Caller} on {ToolName} requiring {RequiredScopes} with trace {TraceId}",
             allowed ? "allow" : "deny",
-            redaction.Identifier(CallerClaims.ClientId(user) ?? user?.FindFirstValue("sub")),
-            redaction.Identifier(toolName),
+            SensitiveLogValues.Identifier(CallerClaims.ClientId(user) ?? user?.FindFirstValue("sub")),
+            SensitiveLogValues.Identifier(toolName),
             requirement is null ? "" : string.Join(' ', requirement.Scopes),
             Activity.Current?.TraceId.ToString() ?? accessor.HttpContext?.TraceIdentifier);
 
@@ -94,8 +106,12 @@ internal static class CallerClaims
     public static string? ClientId(ClaimsPrincipal? user) =>
         user?.FindFirstValue("azp") ?? user?.FindFirstValue("client_id");
 
-    public static HashSet<string> Scopes(ClaimsPrincipal user) =>
-        user.FindAll("scope").SelectMany(claim => claim.Value.Split(' ', StringSplitOptions.RemoveEmptyEntries))
+    public static HashSet<string> Scopes(ClaimsPrincipal user)
+    {
+        var claimType = user.HasClaim(claim => claim.Type == "scope") ? "scope" : "scp";
+        return user.Claims.Where(claim => string.Equals(claim.Type, claimType, StringComparison.Ordinal))
+            .SelectMany(claim => claim.Value.Split(' ', StringSplitOptions.RemoveEmptyEntries))
             .Where(scope => HvoScopes.AllScopes.Contains(scope, StringComparer.Ordinal))
             .ToHashSet(StringComparer.Ordinal);
+    }
 }

@@ -7,6 +7,7 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using HVO.McpHub.Abstractions;
 using HVO.McpHub.Host;
+using HVO.McpHub.Tests;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Hosting.Server;
@@ -88,7 +89,6 @@ public sealed class HubSecurityTests(KeycloakFixture keycloak) : IClassFixture<K
     [InlineData(HvoScopes.WeatherRead, RoofTool, HvoScopes.RoofControl)]
     [InlineData(HvoScopes.WeatherRead, UrgentTool, HvoScopes.WeatherRead + " " + HvoScopes.NotifyUrgent)]
     [InlineData(HvoScopes.NotifyUrgent, UrgentTool, HvoScopes.WeatherRead + " " + HvoScopes.NotifyUrgent)]
-    [InlineData(HvoScopes.WeatherRead, UnregisteredTool, "")]
     public async Task ScopeFilterDeniesUnauthorizedToolCallsAndAuditsTheDecision(string? scope, string tool, string required)
     {
         using var factory = CreateFactory();
@@ -96,10 +96,7 @@ public sealed class HubSecurityTests(KeycloakFixture keycloak) : IClassFixture<K
         var logs = CaptureLogs(factory.Services);
         var token = keycloak.CreateToken(scope);
 
-        using var response = await SendMcp(client, token, "tools/call", new { name = tool });
-        var result = (await ReadRpc(response)).GetProperty("result");
-        Assert.True(result.GetProperty("isError").GetBoolean());
-        Assert.Equal("insufficient_scope", result.GetProperty("content")[0].GetProperty("text").GetString());
+        await AssertScopeDenied(client, token, tool);
         AssertAudit(logs, "deny", tool, required);
         Assert.All(logs.Lines, line =>
             Assert.True(!line.Contains(token, StringComparison.Ordinal), "An application log included the bearer token."));
@@ -118,17 +115,172 @@ public sealed class HubSecurityTests(KeycloakFixture keycloak) : IClassFixture<K
         AssertAudit(logs, "allow", UrgentTool, scope);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ScpOnlyTokenGrantsExactCanonicalScopes(bool useRepeatedClaims)
+    {
+        using var factory = CreateFactory();
+        using var client = factory.CreateClient();
+        var scp = useRepeatedClaims
+            ? new[] { HvoScopes.WeatherRead, HvoScopes.PowerRead }
+            : new[] { $"{HvoScopes.WeatherRead} {HvoScopes.PowerRead}" };
+
+        using var response = await SendMcp(client, keycloak.CreateToken(scope: null, scp: scp),
+            "tools/call", new { name = "hub_get_identity" });
+        var identity = (await ReadRpc(response)).GetProperty("result").GetProperty("structuredContent");
+        Assert.Equal(new[] { HvoScopes.PowerRead, HvoScopes.WeatherRead }, Strings(identity.GetProperty("scopes")));
+    }
+
+    [Theory]
+    [InlineData("hvo:weather:read-extra", "hub_get_identity")]
+    [InlineData("HVO:weather:read", "hub_get_identity")]
+    [InlineData(HvoScopes.WeatherRead, RoofTool)]
+    [InlineData(HvoScopes.WeatherRead, UrgentTool)]
+    public async Task ScpOnlyTokenCannotGrantNearMatchesOrUnlistedPrivileges(string scp, string tool)
+    {
+        using var factory = CreateFactory();
+        using var client = factory.CreateClient();
+        await AssertScopeDenied(client, keycloak.CreateToken(scope: null, scp: [scp]), tool);
+    }
+
+    [Theory]
+    [InlineData(HvoScopes.WeatherRead, HvoScopes.WeatherRead + " " + HvoScopes.NotifyUrgent, UrgentTool)]
+    [InlineData(HvoScopes.WeatherRead, HvoScopes.RoofControl, RoofTool)]
+    [InlineData("", HvoScopes.WeatherRead, "hub_get_identity")]
+    public async Task ScopeClaimTakesPrecedenceOverScp(string scope, string scp, string tool)
+    {
+        using var factory = CreateFactory();
+        using var client = factory.CreateClient();
+        await AssertScopeDenied(client, keycloak.CreateToken(scope, scp: [scp]), tool);
+    }
+
+    [Theory]
+    [InlineData("orca-janus")]
+    [InlineData("allow")]
+    [InlineData("o")]
+    [InlineData(HvoScopes.WeatherRead)]
+    public async Task McpHeadersCannotAlterAuthorizationAudit(string apiKeyHeader)
+    {
+        using var factory = CreateFactory();
+        using var client = factory.CreateClient();
+        var logs = CaptureLogs(factory.Services);
+        using var response = await SendMcp(client, keycloak.CreateToken(), "tools/call",
+            new { name = "hub_get_identity" }, ("X-Api-Key", apiKeyHeader));
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        AssertAudit(logs, "allow", "hub_get_identity", HvoScopes.WeatherRead);
+    }
+
+    [Fact]
+    public void StartupRejectsToolWithoutScopeRequirements()
+    {
+        using var secrets = new TestDirectory("mcp-startup-");
+        var error = Assert.Throws<InvalidOperationException>(() =>
+            CreateKestrelApp(secrets.FullName, configure: builder => builder.Services.AddMcpServer()
+                .WithTools([McpServerTool.Create(() => "test tool ran", new() { Name = UnregisteredTool })])));
+        Assert.Contains(UnregisteredTool, error.Message);
+    }
+
+    [Theory]
+    [InlineData("*")]
+    [InlineData("https://client.example/path")]
+    public void InvalidConfiguredOriginFailsStartup(string origin)
+    {
+        using var secrets = new TestDirectory("mcp-origin-invalid-");
+        var error = Assert.Throws<Microsoft.Extensions.Options.OptionsValidationException>(() =>
+            CreateKestrelApp(secrets.FullName, configure: builder => builder.Configuration["Auth:AllowedOrigins:0"] = origin));
+        Assert.Contains("Auth:AllowedOrigins", error.Message);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("https://client.example")]
+    public async Task BothListenersEnforceMcpOriginAllowlist(string? allowedOrigin)
+    {
+        using var secrets = new TestDirectory("mcp-origin-");
+        await using var app = CreateKestrelApp(secrets.FullName, configure: builder =>
+        {
+            if (allowedOrigin is not null)
+            {
+                builder.Configuration["Auth:AllowedOrigins:0"] = allowedOrigin;
+            }
+        });
+        await app.StartAsync();
+        var (privateUrl, publicUrl) = ListenerUrls(app);
+        foreach (var url in new[] { privateUrl, publicUrl })
+        {
+            using var client = new HttpClient { BaseAddress = url };
+            var token = keycloak.CreateToken();
+            using var withoutOrigin = await SendMcp(client, token, "initialize", InitializeParameters());
+            Assert.Equal(HttpStatusCode.OK, withoutOrigin.StatusCode);
+
+            var origins = new[]
+            {
+                "https://denied.example", "null", "https://client.example/path",
+                "https://client.example:444", "http://client.example", "https://client.example, https://denied.example"
+            };
+            foreach (var origin in origins)
+            {
+                // A malformed/disallowed origin is rejected even before the missing-token challenge.
+                using var denied = await SendMcp(client, null, "initialize", InitializeParameters(), ("Origin", origin));
+                Assert.Equal(HttpStatusCode.Forbidden, denied.StatusCode);
+                Assert.Empty(await denied.Content.ReadAsStringAsync());
+            }
+
+            using var candidate = await SendMcp(client, token, "initialize", InitializeParameters(),
+                ("Origin", "HTTPS://CLIENT.EXAMPLE:443"));
+            Assert.Equal(allowedOrigin is null ? HttpStatusCode.Forbidden : HttpStatusCode.OK, candidate.StatusCode);
+            if (allowedOrigin is null)
+            {
+                Assert.Empty(await candidate.Content.ReadAsStringAsync());
+            }
+
+            using var multiple = await SendMcp(client, token, "initialize", InitializeParameters(),
+                ("Origin", "https://client.example"), ("Origin", "https://client.example"));
+            Assert.Equal(HttpStatusCode.Forbidden, multiple.StatusCode);
+            Assert.Empty(await multiple.Content.ReadAsStringAsync());
+        }
+    }
+
+    [Fact]
+    public void AppLoggerRedactsBearerAndQualifiedProperties()
+    {
+        using var factory = CreateFactory();
+        var logs = CaptureLogs(factory.Services);
+        var logger = factory.Services.GetRequiredService<ILoggerFactory>().CreateLogger("HVO.McpHub.TestPayload");
+        var token = keycloak.CreateToken();
+        var clientSecret = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
+        var password = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
+        KeyValuePair<string, object?>[] properties =
+            [new("Payload", $"Bearer {token}"), new("Keycloak:ClientSecret", clientSecret), new("Login.Password", password)];
+        logger.Log(LogLevel.Information, new EventId(1), properties, null,
+            (state, _) => $"Received {state[0].Value} then {state[1].Value} and {state[2].Value}");
+
+        var line = Assert.Single(logs.Lines);
+        Assert.True(new[] { token, clientSecret, password }.All(value => !line.Contains(value, StringComparison.Ordinal)),
+            "The captured log included an unredacted credential.");
+        using var document = JsonDocument.Parse(line);
+        var log = document.RootElement;
+        Assert.Equal("HVO.McpHub.TestPayload", log.GetProperty("category").GetString());
+        Assert.Equal("Received [REDACTED] then [REDACTED] and [REDACTED]", log.GetProperty("message").GetString());
+        var fields = log.GetProperty("fields");
+        Assert.Equal("[REDACTED]", fields.GetProperty("Payload").GetString());
+        Assert.Equal("[REDACTED]", fields.GetProperty("Keycloak:ClientSecret").GetString());
+        Assert.Equal("[REDACTED]", fields.GetProperty("Login.Password").GetString());
+    }
+
     [Fact]
     public async Task LoopbackListenersEnforceIsolationAndLoadDiagnosticsKeyFromFiles()
     {
         using var secrets = new TestDirectory("mcp-secrets-");
-        var key = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
+        var key = Convert.ToHexString(RandomNumberGenerator.GetBytes(8));
         var overrideKey = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
         var overrideName = "Diagnostics__ApiKeyOverride";
         await File.WriteAllTextAsync(Path.Combine(secrets.FullName, "Diagnostics__ApiKey"), key + "\r\n");
         await File.WriteAllTextAsync(Path.Combine(secrets.FullName, overrideName), overrideKey + "\n");
 
-        await using var app = CreateKestrelApp(secrets.FullName);
+        await using var app = CreateKestrelApp(secrets.FullName, configure: builder =>
+            builder.Services.AddSingleton<IStartupFilter, DiagnosticsLogStartupFilter>());
         await app.StartAsync();
         var logs = CaptureLogs(app.Services);
         var (privateUrl, publicUrl) = ListenerUrls(app);
@@ -144,7 +296,8 @@ public sealed class HubSecurityTests(KeycloakFixture keycloak) : IClassFixture<K
         }
 
         foreach (var path in new[] { "/health", "/health/live", "/health/ready", "/diagnostics",
-            "/admin", "/mcp/.well-known/oauth-protected-resource", "/mcp/" })
+            "/admin", "/mcp/.well-known/oauth-protected-resource", "/mcp/",
+            "/MCP", "/HEALTH", "/DIAGNOSTICS", "/health/", "/diagnostics/" })
         {
             using var request = new HttpRequestMessage(HttpMethod.Get, path);
             request.Headers.Add("X-Api-Key", key);
@@ -164,8 +317,17 @@ public sealed class HubSecurityTests(KeycloakFixture keycloak) : IClassFixture<K
         await AssertDiagnostics(privateClient, overrideKey, HttpStatusCode.Unauthorized);
         await AssertDiagnostics(privateClient, key, HttpStatusCode.OK);
         await AssertDiagnostics(privateClient, key, HttpStatusCode.OK, bearer: true);
+        var diagnosticsLogs = logs.Lines.Select(line => JsonSerializer.Deserialize<JsonElement>(line))
+            .Where(entry => entry.GetProperty("category").GetString() == "HVO.McpHub.TestDiagnostics").ToArray();
+        Assert.Equal(3, diagnosticsLogs.Length);
+        foreach (var entry in diagnosticsLogs)
+        {
+            Assert.Equal("Diagnostics fixture received [REDACTED]", entry.GetProperty("message").GetString());
+            Assert.Equal("[REDACTED]", entry.GetProperty("fields").GetProperty("Payload").GetString());
+        }
         Assert.All(logs.Lines, line =>
-            Assert.True(!line.Contains(key, StringComparison.Ordinal), "An application log included the diagnostics key."));
+            Assert.True(!line.Contains(key, StringComparison.Ordinal) && !line.Contains(overrideKey, StringComparison.Ordinal),
+                "An application log included a diagnostics credential."));
 
         const string variable = "Diagnostics__ApiKey_FILE";
         var previousPath = Environment.GetEnvironmentVariable(variable);
@@ -189,10 +351,19 @@ public sealed class HubSecurityTests(KeycloakFixture keycloak) : IClassFixture<K
         }
     }
 
-    [Fact]
-    public async Task UnconfiguredDiagnosticsFailsClosed()
+    [Theory]
+    [InlineData(null)]
+    [InlineData(0)]
+    [InlineData(15)]
+    public async Task MissingEmptyOrShortDiagnosticsKeyFailsClosed(int? configuredLength)
     {
         using var secrets = new TestDirectory("mcp-empty-secrets-");
+        if (configuredLength is int length)
+        {
+            var value = Convert.ToHexString(RandomNumberGenerator.GetBytes(16))[..length];
+            await File.WriteAllTextAsync(Path.Combine(secrets.FullName, "Diagnostics__ApiKey"), value);
+        }
+
         await using var app = CreateKestrelApp(secrets.FullName);
         await app.StartAsync();
         using var client = new HttpClient { BaseAddress = ListenerUrls(app).Private };
@@ -202,13 +373,14 @@ public sealed class HubSecurityTests(KeycloakFixture keycloak) : IClassFixture<K
     private WebApplicationFactory<Program> CreateFactory() => new WebApplicationFactory<Program>()
         .WithWebHostBuilder(builder => builder.ConfigureServices(services =>
         {
+            services.AddSingleton<IStartupFilter, PrivateListenerStartupFilter>();
             keycloak.ConfigureBackchannel(services);
             services.AddSingleton(new ToolScopeRequirement(RoofTool, HvoScopes.RoofControl));
             services.AddSingleton(new ToolScopeRequirement(UrgentTool, HvoScopes.WeatherRead, HvoScopes.NotifyUrgent));
             services.AddMcpServer().WithTools<TestTools>();
         }));
 
-    private WebApplication CreateKestrelApp(string secretsDirectory)
+    private WebApplication CreateKestrelApp(string secretsDirectory, Action<WebApplicationBuilder>? configure = null)
     {
         var builder = WebApplication.CreateBuilder(new WebApplicationOptions
         {
@@ -223,6 +395,7 @@ public sealed class HubSecurityTests(KeycloakFixture keycloak) : IClassFixture<K
             ["Secrets:Directory"] = secretsDirectory
         });
         keycloak.ConfigureBackchannel(builder.Services);
+        configure?.Invoke(builder);
         return HubApplication.Build(builder);
     }
 
@@ -283,7 +456,16 @@ public sealed class HubSecurityTests(KeycloakFixture keycloak) : IClassFixture<K
         }
     }
 
-    private static async Task<HttpResponseMessage> SendMcp(HttpClient client, string? token, string method, object? parameters = null)
+    private static async Task AssertScopeDenied(HttpClient client, string token, string tool)
+    {
+        using var response = await SendMcp(client, token, "tools/call", new { name = tool });
+        var result = (await ReadRpc(response)).GetProperty("result");
+        Assert.True(result.GetProperty("isError").GetBoolean());
+        Assert.Equal("insufficient_scope", result.GetProperty("content")[0].GetProperty("text").GetString());
+    }
+
+    private static async Task<HttpResponseMessage> SendMcp(HttpClient client, string? token, string method,
+        object? parameters = null, params (string Name, string Value)[] headers)
     {
         using var request = new HttpRequestMessage(HttpMethod.Post, "/mcp")
         {
@@ -298,6 +480,11 @@ public sealed class HubSecurityTests(KeycloakFixture keycloak) : IClassFixture<K
         if (token is not null)
         {
             request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+        }
+
+        foreach (var (name, value) in headers)
+        {
+            request.Headers.TryAddWithoutValidation(name, value);
         }
 
         return await client.SendAsync(request);
@@ -341,7 +528,10 @@ public sealed class HubSecurityTests(KeycloakFixture keycloak) : IClassFixture<K
         Assert.Equal(KeycloakFixture.Caller, fields.GetProperty("Caller").GetString());
         Assert.Equal(tool, fields.GetProperty("ToolName").GetString());
         Assert.Equal(scopes, fields.GetProperty("RequiredScopes").GetString());
-        Assert.False(string.IsNullOrWhiteSpace(fields.GetProperty("TraceId").GetString()));
+        var traceId = fields.GetProperty("TraceId").GetString();
+        Assert.False(string.IsNullOrWhiteSpace(traceId));
+        Assert.Equal($"MCP tool authorization {decision} for {KeycloakFixture.Caller} on {tool} requiring {scopes} with trace {traceId}",
+            audit.GetProperty("message").GetString());
     }
 
     private sealed class LogCapture(RedactedConsoleFormatter formatter) : ILoggerProvider
@@ -372,6 +562,30 @@ public sealed class HubSecurityTests(KeycloakFixture keycloak) : IClassFixture<K
         public void Dispose() => _directory.Delete(recursive: true);
     }
 
+    private sealed class DiagnosticsLogStartupFilter(ILoggerFactory logging) : IStartupFilter
+    {
+        public Action<IApplicationBuilder> Configure(Action<IApplicationBuilder> next) => app =>
+        {
+            var logger = logging.CreateLogger("HVO.McpHub.TestDiagnostics");
+            app.Use((context, following) =>
+            {
+                if (context.Features.Get<ListenerBoundary>() == ListenerBoundary.Private &&
+                    context.Request.Path == "/diagnostics")
+                {
+                    var credential = context.Request.Headers["X-Api-Key"].FirstOrDefault()
+                        ?? context.Request.Headers.Authorization.FirstOrDefault();
+                    if (credential is not null)
+                    {
+                        logger.LogInformation("Diagnostics fixture received {Payload}", credential);
+                    }
+                }
+
+                return following(context);
+            });
+            next(app);
+        };
+    }
+
     private sealed class TestTools
     {
         [McpServerTool(Name = RoofTool), Description("Test fixture")]
@@ -380,7 +594,5 @@ public sealed class HubSecurityTests(KeycloakFixture keycloak) : IClassFixture<K
         [McpServerTool(Name = UrgentTool), Description("Test fixture")]
         public static string Urgent() => "test tool ran";
 
-        [McpServerTool(Name = UnregisteredTool), Description("Test fixture")]
-        public static string Unregistered() => "test tool ran";
     }
 }

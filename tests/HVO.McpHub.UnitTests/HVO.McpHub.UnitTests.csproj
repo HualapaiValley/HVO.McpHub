@@ -11,6 +11,7 @@
     <PackageReference Include="xunit.runner.visualstudio" PrivateAssets="all" />
   </ItemGroup>
   <ItemGroup>
+    <Compile Include="../Shared/PrivateListenerStartupFilter.cs" Link="PrivateListenerStartupFilter.cs" />
     <ProjectReference Include="../../src/HVO.McpHub.Abstractions/HVO.McpHub.Abstractions.csproj" />
     <ProjectReference Include="../../src/HVO.McpHub.Host/HVO.McpHub.Host.csproj" />
   </ItemGroup>
