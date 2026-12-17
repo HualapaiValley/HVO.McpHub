@@ -11,7 +11,17 @@ for setting in "${!MCPHUB_@}"; do
 done
 unset Auth__AllowedOrigins__0 Providers__Cameras__AllowedCameras__0
 
-scratch=$(mktemp -d "${TMPDIR:-/tmp}/mcphub-rehearsal.XXXXXXXX")
+fail() {
+    printf 'FAIL %s\n' "$1" >&2
+    exit 1
+}
+
+scratch_root=$(CDPATH= cd -- "${TMPDIR:-/tmp}" && pwd -P)
+if [[ "$scratch_root" == "$repo_root" || "$scratch_root" == "$repo_root/"* ]]; then
+    fail "TMPDIR must be outside the Docker build context"
+fi
+
+scratch=$(mktemp -d "$scratch_root/mcphub-rehearsal.XXXXXXXX")
 project=mcphub-rehearsal-${scratch##*.}
 project=${project,,}
 export MCPHUB_IMAGE="$project:local"
@@ -20,11 +30,6 @@ export MCPHUB_PRIVATE_PORT=0 MCPHUB_PUBLIC_PORT=0
 
 compose=(docker compose --env-file /dev/null -f deploy/hvo-docker/compose.yaml -p "$project")
 project_filter="label=com.docker.compose.project=$project"
-
-fail() {
-    printf 'FAIL %s\n' "$1" >&2
-    exit 1
-}
 
 cleanup() {
     local status=$? cleanup_failed=0 containers networks volumes
@@ -52,6 +57,8 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+"${compose[@]}" build --no-cache mcphub
+
 # The outer mktemp directory is private. Inside the bind mount, allow traversal
 # and file reads by the non-root container UID.
 mkdir -m 0755 -- "$MCPHUB_SECRETS_DIR"
@@ -69,7 +76,6 @@ assert_no_secrets() {
     [[ $result == 1 ]] || fail "secret scan for $2"
 }
 
-"${compose[@]}" build --no-cache mcphub
 "${compose[@]}" up -d --no-build --wait --wait-timeout 90 mcphub
 container=$("${compose[@]}" ps -q mcphub)
 [[ -n "$container" ]] || fail "running Hub container"
@@ -166,3 +172,8 @@ assert_no_secrets "$scratch/inspect" "container inspect"
 assert_no_secrets "$scratch/env" "container environment"
 assert_no_secrets "$scratch/logs" "container logs"
 printf 'PASS secret-free HTTP responses, image history, container inspect, environment, and logs\n'
+
+warning_status=0
+grep -Fq -- 'Overriding address(es)' "$scratch/logs" || warning_status=$?
+[[ $warning_status == 1 ]] || fail "Kestrel address override warning check"
+printf 'PASS no Kestrel address override warning in container logs\n'

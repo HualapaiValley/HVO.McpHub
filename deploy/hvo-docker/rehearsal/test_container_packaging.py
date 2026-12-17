@@ -37,7 +37,8 @@ class ContainerPackagingTests(unittest.TestCase):
         runtime = (ROOT / "Dockerfile").read_text().split("\nFROM ")[-1]
         self.assertTrue(runtime.startswith("mcr.microsoft.com/dotnet/aspnet:10.0.13-noble-chiseled AS runtime\n"))
         for line in (
-            "USER $APP_UID", "ENV DOTNET_EnableDiagnostics=0 ASPNETCORE_URLS=\"\"",
+            "USER $APP_UID",
+            'ENV DOTNET_EnableDiagnostics=0 ASPNETCORE_URLS="" ASPNETCORE_HTTP_PORTS="" ASPNETCORE_HTTPS_PORTS=""',
             "EXPOSE 8080 8443", "COPY --from=build /app/publish/ ./",
             'ENTRYPOINT ["dotnet", "/app/HVO.McpHub.Host.dll"]',
         ):
@@ -107,6 +108,18 @@ class ContainerPackagingTests(unittest.TestCase):
 
     def test_rehearsal_shell_syntax(self):
         subprocess.run(["bash", "-n", RUNNER], check=True)
+
+    def test_rehearsal_keeps_secret_fixtures_out_of_the_build_context(self):
+        script = RUNNER.read_text()
+        resolve = script.index('scratch_root=$(CDPATH= cd -- "${TMPDIR:-/tmp}" && pwd -P)')
+        guard = script.index('if [[ "$scratch_root" == "$repo_root" || "$scratch_root" == "$repo_root/"* ]]; then')
+        reject = script.index('fail "TMPDIR must be outside the Docker build context"')
+        allocate = script.index('scratch=$(mktemp -d "$scratch_root/mcphub-rehearsal.XXXXXXXX")')
+        build = script.index('"${compose[@]}" build --no-cache mcphub')
+        self.assertTrue(resolve < guard < reject < allocate < build)
+        for fixture in ('> "$MCPHUB_SECRETS_DIR/', '> "$scratch/secret-patterns"', '> "$scratch/diagnostics-header"'):
+            with self.subTest(fixture=fixture):
+                self.assertLess(build, script.index(fixture))
 
 
 if __name__ == "__main__":

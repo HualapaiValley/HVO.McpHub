@@ -12,11 +12,18 @@ docker compose -f deploy/hvo-docker/compose.yaml --env-file deploy/hvo-docker/.e
 docker compose -f deploy/hvo-docker/compose.yaml --env-file deploy/hvo-docker/.env build
 ```
 
-Set `MCPHUB_APP_VERSION` and `MCPHUB_VCS_REF` to the release version and source commit before a release build. For a registry release, set `MCPHUB_IMAGE` to the approved image reference, pull it, and use `up --no-build`. Use a Buildx builder with AMD64 and ARM64 workers or emulation to build both platforms from the root Dockerfile.
+Set `MCPHUB_APP_VERSION` and `MCPHUB_VCS_REF` to the release version and source commit before a release build. For a registry release, set `MCPHUB_IMAGE` to the approved image reference, pull it, and use `up --no-build`. Build both platforms from the root Dockerfile on native AMD64 and ARM64 builders. Use a Buildx builder with native nodes for both architectures, or publish each native build and assemble the two references into a multi-arch manifest list.
 
 ## Provision file-backed secrets
 
-Provision the approved secret-store values as direct regular files under `MCPHUB_SECRETS_DIR` (default `./secrets` relative to this Compose file). Put a custom secret directory outside the repository build context. Compose mounts the directory read-only at `/run/secrets`. Set directory and file permissions so the container's effective UID can traverse the directory and read the files. On a standard Linux Docker host, obtain that UID with `docker image inspect --format '{{.Config.User}}' hvo-mcphub:local` using the image you built or pulled. Use owner-only access where possible, such as directory mode `0700` and file mode `0600` owned by that UID. With user namespace remapping, use the corresponding mapped host UID.
+Provision the approved secret-store values as direct regular files under `MCPHUB_SECRETS_DIR` (default `./secrets` relative to this Compose file). Put a custom secret directory outside the repository build context. Compose mounts the directory read-only at `/run/secrets`. Set directory and file permissions so the container's effective UID can traverse the directory and read the files. After building or pulling the image, look up the UID using the image selected by Compose.
+
+```sh
+image=$(docker compose -f deploy/hvo-docker/compose.yaml --env-file deploy/hvo-docker/.env config --images)
+docker image inspect --format '{{.Config.User}}' "$image"
+```
+
+Use owner-only access where possible, such as directory mode `0700` and file mode `0600` owned by that UID. With user namespace remapping, use the corresponding mapped host UID.
 
 | Secret filename | Use |
 | --- | --- |
@@ -51,7 +58,7 @@ Record the currently verified image tag or digest and non-secret configuration b
 
 ## Security rehearsal
 
-Run from the repository root on a Linux Docker host with Docker Compose, Bash, curl, and Python 3. Use a short, local temporary directory via `TMPDIR` if the default temporary storage is network-mounted. On older Docker releases, use the network isolation described above.
+Run from the repository root on a Linux Docker host with Docker Compose, Bash, curl, and Python 3. The rehearsal requires temporary storage outside the Docker build context. Set `TMPDIR` to a short, local directory if the default temporary storage is network-mounted. On older Docker releases, use the network isolation described above.
 
 ```sh
 deploy/hvo-docker/rehearsal/run-container-rehearsal.sh

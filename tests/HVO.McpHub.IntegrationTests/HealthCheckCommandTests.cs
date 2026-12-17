@@ -60,14 +60,34 @@ public class HealthCheckCommandTests
         Assert.Equal(1, await RunProbeAsync("fixture-invalid-port"));
     }
 
-    private static async Task<int> RunProbeAsync(string port)
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ProbeFailsSilentlyForInvalidJsonConfiguration(bool duplicateKey)
+    {
+        var json = duplicateKey
+            ? """{"fixture-key-marker":1,"fixture-key-marker":2}"""
+            : """{"fixture-key-marker":""";
+        var directory = Directory.CreateTempSubdirectory();
+        try
+        {
+            await File.WriteAllTextAsync(Path.Combine(directory.FullName, "appsettings.json"), json);
+            Assert.Equal(1, await RunProbeAsync("8080", directory.FullName));
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
+        }
+    }
+
+    private static async Task<int> RunProbeAsync(string port, string? workingDirectory = null)
     {
         var start = new ProcessStartInfo(Environment.GetEnvironmentVariable("DOTNET_HOST_PATH") ?? "dotnet")
         {
             RedirectStandardOutput = true,
             RedirectStandardError = true,
             UseShellExecute = false,
-            WorkingDirectory = AppContext.BaseDirectory
+            WorkingDirectory = workingDirectory ?? AppContext.BaseDirectory
         };
         start.ArgumentList.Add(typeof(Program).Assembly.Location);
         start.ArgumentList.Add("--healthcheck");
@@ -90,8 +110,8 @@ public class HealthCheckCommandTests
             }
         }
 
-        Assert.Empty(await output);
-        Assert.Empty(await error);
+        Assert.True((await output).Length == 0, "The healthcheck wrote to stdout.");
+        Assert.True((await error).Length == 0, "The healthcheck wrote to stderr.");
         return process.ExitCode;
     }
 }

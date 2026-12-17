@@ -22,7 +22,7 @@ LABEL org.opencontainers.image.source="https://github.com/HualapaiValley/HVO.Mcp
 
 USER $APP_UID
 WORKDIR /app
-ENV DOTNET_EnableDiagnostics=0 ASPNETCORE_URLS=""
+ENV DOTNET_EnableDiagnostics=0 ASPNETCORE_URLS="" ASPNETCORE_HTTP_PORTS="" ASPNETCORE_HTTPS_PORTS=""
 EXPOSE 8080 8443
 COPY --from=build /app/publish/ ./
 HEALTHCHECK --interval=10s --timeout=5s --start-period=15s --retries=3 \

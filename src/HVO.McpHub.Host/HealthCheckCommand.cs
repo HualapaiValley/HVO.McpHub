@@ -12,8 +12,10 @@ internal static class HealthCheckCommand
         {
             port = ResolvePort(WebApplication.CreateBuilder().Configuration);
         }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or FormatException)
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException
+            or InvalidDataException or FormatException)
         {
+            // Configuration errors can include keys and file paths.
             return 1;
         }
 
