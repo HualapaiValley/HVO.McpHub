@@ -13,6 +13,8 @@ internal sealed class HvoWebSiteWeatherClient(IHttpClientFactory clients, IOptio
     private const string CurrentPath = "api/v1/weather/current";
     private const string HighsLowsPath = "api/v1/weather/highs-lows";
     private const string HourlyPath = "api/v1/weather/hourly/recent";
+    private static readonly ProviderHealth InvalidProbeResponse =
+        new(ProviderHealthStatus.Degraded, "upstream_invalid_response");
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
     {
         RespectNullableAnnotations = true,
@@ -35,9 +37,19 @@ internal sealed class HvoWebSiteWeatherClient(IHttpClientFactory clients, IOptio
         string? start, string? end, string? stationId, CancellationToken cancellationToken) =>
         GetAsync<WeatherHighsLowsResponse>(WeatherHistoryQuery.Build(HighsLowsPath, start, end, stationId), cancellationToken);
 
-    public Task<WeatherHourlyResponse[]> GetHourlyAsync(
-        string? start, string? end, string? stationId, int limit, CancellationToken cancellationToken) =>
-        GetAsync<WeatherHourlyResponse[]>(WeatherHistoryQuery.Build(HourlyPath, start, end, stationId, limit), cancellationToken);
+    public async Task<WeatherHourlyResponse[]> GetHourlyAsync(
+        string? start, string? end, string? stationId, int limit, CancellationToken cancellationToken)
+    {
+        var path = WeatherHistoryQuery.Build(HourlyPath, start, end, stationId, limit);
+        var hours = await GetAsync<WeatherHourlyResponse[]>(path, cancellationToken);
+        // System.Text.Json does not enforce array element nullability and can read numeric overflow as infinity.
+        if (hours.Any(hour => hour is null || !hour.HasFiniteSensorValues()))
+        {
+            throw InvalidResponse();
+        }
+
+        return hours;
+    }
 
     public async ValueTask<ProviderHealth> ProbeAsync(CancellationToken cancellationToken)
     {
@@ -51,10 +63,43 @@ internal sealed class HvoWebSiteWeatherClient(IHttpClientFactory clients, IOptio
             using var client = clients.CreateClient(ClientName);
             using var timeout = CreateDeadline(Math.Min(_options.TimeoutSeconds, 2), cancellationToken);
             using var response = await SendAsync(client, CurrentPath, timeout.Token);
-            // Current weather returns 404 when the station has no observations.
-            return response.IsSuccessStatusCode || response.StatusCode == HttpStatusCode.NotFound
-                ? new(ProviderHealthStatus.Healthy, "reachable")
-                : new(ProviderHealthStatus.Degraded, "upstream_unavailable");
+            if (response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
+            {
+                return new(ProviderHealthStatus.Degraded, "upstream_rejected");
+            }
+
+            if (response.StatusCode is not (HttpStatusCode.OK or HttpStatusCode.NotFound))
+            {
+                return new(ProviderHealthStatus.Degraded, "upstream_unavailable");
+            }
+
+            var mediaType = response.Content.Headers.ContentType?.MediaType;
+            if (!string.Equals(mediaType, "application/json", StringComparison.OrdinalIgnoreCase) &&
+                !(mediaType is not null && mediaType.StartsWith("application/", StringComparison.OrdinalIgnoreCase) &&
+                    mediaType.EndsWith("+json", StringComparison.OrdinalIgnoreCase)))
+            {
+                return InvalidProbeResponse;
+            }
+
+            if (response.StatusCode == HttpStatusCode.OK)
+            {
+                await ReadPayloadAsync<CurrentWeatherResponse>(response.Content, timeout.Token);
+            }
+            else
+            {
+                var problem = await ReadPayloadAsync<WeatherProblem>(response.Content, timeout.Token);
+                if (problem.Title != "Current Weather Data Not Found")
+                {
+                    return InvalidProbeResponse;
+                }
+            }
+
+            return new(ProviderHealthStatus.Healthy, "reachable");
+        }
+        catch (Exception error) when (error is JsonException or
+            HttpRequestException { HttpRequestError: HttpRequestError.ConfigurationLimitExceeded })
+        {
+            return InvalidProbeResponse;
         }
         catch (Exception error) when (error is HttpRequestException or IOException ||
             error is OperationCanceledException && !cancellationToken.IsCancellationRequested)
@@ -85,11 +130,7 @@ internal sealed class HvoWebSiteWeatherClient(IHttpClientFactory clients, IOptio
                 };
             }
 
-            // This also enforces the limit when Content-Length is missing or a response uses chunks.
-            await response.Content.LoadIntoBufferAsync(MaxResponseBytes, timeout.Token);
-            await using var body = await response.Content.ReadAsStreamAsync(timeout.Token);
-            return await JsonSerializer.DeserializeAsync<T>(body, Json, timeout.Token)
-                ?? throw new JsonException();
+            return await ReadPayloadAsync<T>(response.Content, timeout.Token);
         }
         catch (HttpRequestException error) when (error.HttpRequestError == HttpRequestError.ConfigurationLimitExceeded)
         {
@@ -105,9 +146,20 @@ internal sealed class HvoWebSiteWeatherClient(IHttpClientFactory clients, IOptio
         }
         catch (JsonException)
         {
-            throw new WeatherApiException("invalid_response", "The weather API returned an invalid response.");
+            throw InvalidResponse();
         }
     }
+
+    private static async Task<T> ReadPayloadAsync<T>(HttpContent content, CancellationToken cancellationToken) where T : class
+    {
+        // This also enforces the limit when Content-Length is missing or a response uses chunks.
+        await content.LoadIntoBufferAsync(MaxResponseBytes, cancellationToken);
+        await using var body = await content.ReadAsStreamAsync(cancellationToken);
+        return await JsonSerializer.DeserializeAsync<T>(body, Json, cancellationToken) ?? throw new JsonException();
+    }
+
+    private static WeatherApiException InvalidResponse() =>
+        new("invalid_response", "The weather API returned an invalid response.");
 
     private async Task<HttpResponseMessage> SendAsync(HttpClient client, string path, CancellationToken cancellationToken)
     {
@@ -127,4 +179,6 @@ internal sealed class HvoWebSiteWeatherClient(IHttpClientFactory clients, IOptio
         timeout.CancelAfter(TimeSpan.FromSeconds(seconds));
         return timeout;
     }
+
+    private sealed record WeatherProblem(string? Title = null);
 }

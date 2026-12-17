@@ -44,7 +44,7 @@ public class HealthEndpointTests(WebApplicationFactory<Program> factory)
         using var host = factory.WithWebHostBuilder(builder => builder.ConfigureServices(services =>
         {
             services.AddSingleton<IStartupFilter, PrivateListenerStartupFilter>();
-            services.AddSingleton<IMcpProviderModule, UnhealthyProvider>();
+            services.AddSingleton<IMcpProviderModule>(new UnhealthyProvider("test-provider"));
         }));
         using var client = host.CreateClient();
         using var live = await client.GetAsync("/health/live");
@@ -59,9 +59,23 @@ public class HealthEndpointTests(WebApplicationFactory<Program> factory)
         Assert.Equal("Unhealthy", check.GetProperty("health").GetString());
     }
 
-    private sealed class UnhealthyProvider : IMcpProviderModule
+    [Theory]
+    [InlineData("")]
+    [InlineData("  ")]
+    [InlineData("wEAtHeR")]
+    [InlineData("HuB")]
+    public void InvalidProviderNamesFailStartup(string name)
     {
-        public string Name => "test-provider";
+        using var host = factory.WithWebHostBuilder(builder => builder.ConfigureServices(services =>
+            services.AddSingleton<IMcpProviderModule>(new UnhealthyProvider(name))));
+
+        var error = Assert.Throws<InvalidOperationException>(() => host.CreateClient());
+        Assert.Contains("Provider names must be", error.Message);
+    }
+
+    private sealed class UnhealthyProvider(string name) : IMcpProviderModule
+    {
+        public string Name => name;
         public IReadOnlyCollection<string> RequiredScopes => [HvoScopes.WeatherRead];
         public ProviderConfiguration Configuration => new(true, false);
 

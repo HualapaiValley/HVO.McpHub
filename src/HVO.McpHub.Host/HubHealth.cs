@@ -5,11 +5,12 @@ namespace HVO.McpHub.Host;
 
 internal static class HubHealth
 {
+    private const string HubCheckName = "hub";
     private const string SummaryKey = "summary";
 
     public static void AddHubHealth(this IServiceCollection services)
     {
-        services.AddHealthChecks().AddCheck("hub", () => HealthCheckResult.Healthy());
+        services.AddHealthChecks().AddCheck(HubCheckName, () => HealthCheckResult.Healthy());
         services.AddOptions<HealthCheckServiceOptions>()
             .Configure<IEnumerable<IMcpProviderModule>>((options, modules) =>
             {
@@ -19,6 +20,18 @@ internal static class HubHealth
                         module.Name, _ => new ProviderCheck(module), failureStatus: null, tags: null));
                 }
             });
+    }
+
+    public static void ValidateProviderNames(IEnumerable<IMcpProviderModule> modules)
+    {
+        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { HubCheckName };
+        foreach (var module in modules)
+        {
+            if (string.IsNullOrWhiteSpace(module.Name) || !names.Add(module.Name))
+            {
+                throw new InvalidOperationException("Provider names must be non-empty, unique ignoring case, and distinct from 'hub'.");
+            }
+        }
     }
 
     public static async Task<IResult> Readiness(HealthCheckService checks, CancellationToken cancellationToken)

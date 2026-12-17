@@ -121,4 +121,19 @@ public sealed class WeatherHourlyResponse
     public double? TotalRainfallInches { get; init; }
     public double? AvgSolarRadiationWm2 { get; init; }
     public double? MaxUvIndex { get; init; }
+
+    internal bool HasFiniteSensorValues() =>
+        IsFinite(AvgTemperatureF) &&
+        IsFinite(MinTemperatureF) &&
+        IsFinite(MaxTemperatureF) &&
+        IsFinite(AvgHumidityPercent) &&
+        IsFinite(AvgDewPointF) &&
+        IsFinite(AvgBarometricPressureInHg) &&
+        IsFinite(AvgWindSpeedMph) &&
+        IsFinite(MaxWindGustMph) &&
+        IsFinite(TotalRainfallInches) &&
+        IsFinite(AvgSolarRadiationWm2) &&
+        IsFinite(MaxUvIndex);
+
+    private static bool IsFinite(double? value) => value is null || double.IsFinite(value.Value);
 }

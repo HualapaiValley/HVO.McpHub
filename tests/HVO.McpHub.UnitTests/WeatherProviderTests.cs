@@ -1,6 +1,7 @@
 using System.Collections;
 using System.Net;
 using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using HVO.McpHub.Abstractions;
 using HVO.McpHub.Host;
@@ -178,13 +179,14 @@ public sealed class WeatherProviderTests
         using var handler = new StubHandler(_ =>
         {
             var bytes = new byte[HvoWebSiteWeatherClient.MaxResponseBytes + 1];
-            return new HttpResponseMessage(HttpStatusCode.OK)
-            {
-                Content = chunked ? new StreamContent(new UnseekableStream(bytes)) : new ByteArrayContent(bytes)
-            };
+            HttpContent content = chunked ? new StreamContent(new UnseekableStream(bytes)) : new ByteArrayContent(bytes);
+            content.Headers.ContentType = new("application/json");
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = content };
         });
-        var error = await Assert.ThrowsAsync<WeatherApiException>(() => Client(handler).GetCurrentAsync(CancellationToken.None));
+        var client = Client(handler);
+        var error = await Assert.ThrowsAsync<WeatherApiException>(() => client.GetCurrentAsync(CancellationToken.None));
         Assert.Equal("response_too_large", error.Code);
+        Assert.Equal(new(ProviderHealthStatus.Degraded, "upstream_invalid_response"), await client.ProbeAsync(CancellationToken.None));
     }
 
     [Theory]
@@ -218,21 +220,64 @@ public sealed class WeatherProviderTests
         Assert.Equal(new(ProviderHealthStatus.Degraded, "upstream_unavailable"), await client.ProbeAsync(CancellationToken.None));
     }
 
+    private const string CurrentPayload =
+        """{"timestamp":"2026-01-02T03:04:06Z","current":{"recordDateTime":"2026-01-02T03:04:05Z","outsideTemperature":null,"barometer":29.98}}""";
+    private const string NoObservationsProblem =
+        """{"title":"Current Weather Data Not Found","status":404,"detail":"Ignored upstream detail"}""";
+
     [Theory]
-    [InlineData(true, HttpStatusCode.OK, ProviderHealthStatus.Healthy, "reachable")]
-    [InlineData(true, HttpStatusCode.NotFound, ProviderHealthStatus.Healthy, "reachable")]
-    [InlineData(true, HttpStatusCode.Unauthorized, ProviderHealthStatus.Degraded, "upstream_unavailable")]
-    [InlineData(false, HttpStatusCode.InternalServerError, ProviderHealthStatus.Healthy, "disabled")]
-    public async Task HealthUsesReachabilityAndSkipsDisabledProvider(
-        bool enabled, HttpStatusCode status, ProviderHealthStatus health, string summary)
+    [InlineData(HttpStatusCode.OK, "application/json", CurrentPayload, ProviderHealthStatus.Healthy, "reachable")]
+    [InlineData(HttpStatusCode.NotFound, "application/problem+json", NoObservationsProblem, ProviderHealthStatus.Healthy, "reachable")]
+    [InlineData(HttpStatusCode.NotFound, "application/json", NoObservationsProblem, ProviderHealthStatus.Healthy, "reachable")]
+    [InlineData(HttpStatusCode.OK, "text/html", "<html>Fallback</html>", ProviderHealthStatus.Degraded, "upstream_invalid_response")]
+    [InlineData(HttpStatusCode.OK, "text/plain", CurrentPayload, ProviderHealthStatus.Degraded, "upstream_invalid_response")]
+    [InlineData(HttpStatusCode.OK, "application/json", """{"status":"ok"}""", ProviderHealthStatus.Degraded, "upstream_invalid_response")]
+    [InlineData(HttpStatusCode.OK, "application/json", """{"timestamp":"2026-01-02T03:04:06Z","current":null}""",
+        ProviderHealthStatus.Degraded, "upstream_invalid_response")]
+    [InlineData(HttpStatusCode.NotFound, "text/html", "<html>Not found</html>", ProviderHealthStatus.Degraded, "upstream_invalid_response")]
+    [InlineData(HttpStatusCode.NotFound, "application/problem+json", """{"title":"Not Found","status":404}""",
+        ProviderHealthStatus.Degraded, "upstream_invalid_response")]
+    [InlineData(HttpStatusCode.Unauthorized, "text/html", "Untrusted response", ProviderHealthStatus.Degraded, "upstream_rejected")]
+    [InlineData(HttpStatusCode.Forbidden, "text/html", "Untrusted response", ProviderHealthStatus.Degraded, "upstream_rejected")]
+    [InlineData(HttpStatusCode.NoContent, "application/json", "", ProviderHealthStatus.Degraded, "upstream_unavailable")]
+    [InlineData(HttpStatusCode.InternalServerError, "text/html", "Untrusted response", ProviderHealthStatus.Degraded, "upstream_unavailable")]
+    public async Task ProbeValidatesCurrentWeatherHttpResponses(
+        HttpStatusCode status, string mediaType, string body, ProviderHealthStatus health, string summary)
     {
         using var handler = new StubHandler(request =>
         {
-            Assert.True(enabled, "A disabled provider made a request.");
             Assert.Equal("/base/api/v1/weather/current", request.RequestUri!.AbsolutePath);
-            return new HttpResponseMessage(status);
+            return new HttpResponseMessage(status) { Content = new StringContent(body, Encoding.UTF8, mediaType) };
         });
-        Assert.Equal(new(health, summary), await Client(handler, enabled).ProbeAsync(CancellationToken.None));
+        Assert.Equal(new(health, summary), await Client(handler).ProbeAsync(CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task DisabledProbeMakesNoRequests()
+    {
+        using var handler = new StubHandler(_ => throw new InvalidOperationException("Unexpected upstream request."));
+        Assert.Equal(new(ProviderHealthStatus.Healthy, "disabled"), await Client(handler, enabled: false).ProbeAsync(CancellationToken.None));
+    }
+
+    [Theory]
+    [InlineData("[null]")]
+    [InlineData("""[{"id":1,"periodStart":"2026-01-02T03:00:00Z","avgTemperatureF":1e309,"stationId":"untrusted detail"}]""")]
+    [InlineData("""[{"id":1,"periodStart":"2026-01-02T03:00:00Z","maxUvIndex":-1e309}]""")]
+    public async Task InvalidHourlyRowsReturnSanitizedToolErrors(string body)
+    {
+        using var handler = new StubHandler(_ => new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent(body, Encoding.UTF8, "application/json")
+        });
+
+        var result = await WeatherTools.GetHourly(Client(handler), CancellationToken.None);
+
+        Assert.True(result.IsError);
+        var structured = JsonSerializer.SerializeToElement(result.StructuredContent);
+        Assert.Equal("invalid_response", structured.GetProperty("code").GetString());
+        var text = Assert.IsType<ModelContextProtocol.Protocol.TextContentBlock>(Assert.Single(result.Content)).Text;
+        Assert.Equal("The weather API returned an invalid response.", text);
+        Assert.Equal(text, structured.GetProperty("message").GetString());
     }
 
     [Fact]

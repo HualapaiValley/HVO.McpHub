@@ -45,8 +45,9 @@ The private listener serves these endpoints on port 8080 by default. Both
 health and diagnostics return HTTP 404 on the public listener, which uses
 port 8443 by default.
 
-Weather probes current endpoint reachability using response headers and a
-deadline of at most two seconds. HTTP 404 indicates a reachable endpoint with
-no current observation. An unreachable or failing optional Weather provider
-reports `Degraded`. A disabled provider reports `Healthy` with a `disabled`
-summary and makes zero downstream calls.
+Weather probes the current endpoint with a deadline of at most two seconds and
+a 256 KiB response body limit. A valid JSON current weather response or the
+Website's `Current Weather Data Not Found` problem response reports `Healthy`.
+Unexpected payloads report `Degraded` with `upstream_invalid_response`. HTTP
+401 and 403 report `Degraded` with `upstream_rejected`. A disabled provider
+reports `Healthy` with a `disabled` summary and makes zero downstream calls.

@@ -135,6 +135,33 @@ public sealed partial class HubSecurityTests
     }
 
     [Fact]
+    public async Task DisabledWeatherStillRequiresScopeAndMakesNoUpstreamRequests()
+    {
+        var requestCount = 0;
+        await using var upstream = await StartWeatherUpstream(context =>
+        {
+            Interlocked.Increment(ref requestCount);
+            context.Response.StatusCode = StatusCodes.Status500InternalServerError;
+            return Task.CompletedTask;
+        });
+        using var secrets = new TestDirectory("mcp-weather-disabled-");
+        await using var app = CreateKestrelApp(secrets.FullName, builder =>
+            builder.Configuration["Providers:Weather:BaseUrl"] = upstream.Urls.Single());
+        await app.StartAsync();
+        using var client = new HttpClient { BaseAddress = ListenerUrls(app).Public };
+        var deniedToken = keycloak.CreateToken(HvoScopes.CamerasRead);
+        var authorizedToken = keycloak.CreateToken();
+
+        foreach (var tool in new[] { CurrentTool, HighsLowsTool, HourlyTool })
+        {
+            await AssertScopeDenied(client, deniedToken, tool);
+            WeatherError(await CallWeather(client, authorizedToken, tool), "provider_disabled");
+        }
+
+        Assert.Equal(0, Volatile.Read(ref requestCount));
+    }
+
+    [Fact]
     public async Task WeatherToolErrorsAreStructuredAndEmptyHourlySucceeds()
     {
         var key = Convert.ToHexString(RandomNumberGenerator.GetBytes(16));
@@ -204,8 +231,11 @@ public sealed partial class HubSecurityTests
         {
             Interlocked.Increment(ref probeCount);
             Assert.Equal(CurrentWeatherPath, context.Request.Path);
-            context.Response.StatusCode = StatusCodes.Status200OK;
-            return Task.CompletedTask;
+            return context.Response.WriteAsJsonAsync(new
+            {
+                timestamp = DateTimeOffset.UtcNow,
+                current = new { recordDateTime = DateTimeOffset.UtcNow, barometer = 30.03m }
+            });
         });
         using var secrets = new TestDirectory("mcp-weather-health-");
         await using var app = CreateKestrelApp(secrets.FullName, builder =>
@@ -338,7 +368,7 @@ public sealed partial class HubSecurityTests
         return result.GetProperty("structuredContent");
     }
 
-    private static void WeatherError(JsonElement result, string code, string key)
+    private static void WeatherError(JsonElement result, string code, string? key = null)
     {
         Assert.True(result.GetProperty("isError").GetBoolean());
         Assert.Equal(code, result.GetProperty("structuredContent").GetProperty("code").GetString());

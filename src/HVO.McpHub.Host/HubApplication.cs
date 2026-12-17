@@ -57,6 +57,7 @@ internal static class HubApplication
         var app = builder.Build();
         app.Services.GetRequiredService<ToolAuthorization>()
             .ValidateRegistrations(app.Services.GetServices<McpServerTool>());
+        HubHealth.ValidateProviderNames(app.Services.GetServices<IMcpProviderModule>());
         app.Services.GetRequiredService<DiagnosticsApiKey>();
         var originPolicy = app.Services.GetRequiredService<McpOriginPolicy>();
 
