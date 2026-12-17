@@ -5,6 +5,7 @@ import base64
 from dataclasses import dataclass
 import hashlib
 from html.parser import HTMLParser
+from http.client import HTTPException
 from http.cookiejar import CookieJar
 import json
 import os
@@ -17,7 +18,7 @@ import signal
 import subprocess
 import tempfile
 import time
-from urllib.error import HTTPError, URLError
+from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
 from urllib.request import build_opener, HTTPCookieProcessor, HTTPRedirectHandler, ProxyHandler, Request
 
@@ -99,7 +100,7 @@ class Response:
         return json.loads(self.body)
 
 
-def request(opener, url, *, method=None, form=None, document=None, bearer=None):
+def request(opener, url, *, method=None, form=None, document=None, bearer=None, timeout=5):
     headers = {}
     data = None
     if form is not None:
@@ -111,7 +112,7 @@ def request(opener, url, *, method=None, form=None, document=None, bearer=None):
     if bearer is not None:
         headers["Authorization"] = f"Bearer {bearer}"
     try:
-        response = opener.open(Request(url, data=data, headers=headers, method=method), timeout=5)
+        response = opener.open(Request(url, data=data, headers=headers, method=method), timeout=timeout)
     except HTTPError as error:
         response = error
     with response:
@@ -123,18 +124,29 @@ def expect(response, status, step):
     return response
 
 
-def wait_ready(opener, port):
-    deadline = time.monotonic() + 240
-    url = f"http://127.0.0.1:{port}/health/ready"
-    while time.monotonic() < deadline:
+def wait_for_json(opener, url, deadline, step, *, health_status=None):
+    last_failure = "startup deadline elapsed before the first request"
+    while (remaining := deadline - time.monotonic()) > 0:
         try:
-            response = request(opener, url)
-            if response.status == 200 and response.json().get("status") == "UP":
-                return
-        except (URLError, TimeoutError):
-            pass
-        time.sleep(2)
-    raise RehearsalError("Keycloak readiness did not return HTTP 200 with status UP")
+            response = request(opener, url, timeout=min(5, remaining))
+            if response.status == 200:
+                body = response.json()
+                if isinstance(body, dict) and (health_status is None or body.get("status") == health_status):
+                    return body
+                last_failure = "unexpected JSON response"
+            elif 500 <= response.status < 600:
+                last_failure = f"HTTP {response.status}"
+            else:
+                expect(response, 200, step)
+        except (OSError, HTTPException, json.JSONDecodeError, UnicodeDecodeError) as error:
+            last_failure = type(error).__name__
+        time.sleep(max(0, min(2, deadline - time.monotonic())))
+    raise RehearsalError(f"{step} timed out ({last_failure})")
+
+
+def wait_ready(opener, port, deadline):
+    url = f"http://127.0.0.1:{port}/health/ready"
+    wait_for_json(opener, url, deadline, "Keycloak readiness", health_status="UP")
 
 
 def der(tag, content):
@@ -265,10 +277,11 @@ class Rehearsal:
         self.read_discovery()
 
     def read_discovery(self):
-        wait_ready(self.http, self.management_port)
-        discovery = expect(
-            request(self.http, self.issuer + "/.well-known/openid-configuration"), 200, "OIDC discovery",
-        ).json()
+        deadline = time.monotonic() + 240
+        wait_ready(self.http, self.management_port, deadline)
+        discovery = wait_for_json(
+            self.http, self.issuer + "/.well-known/openid-configuration", deadline, "OIDC discovery",
+        )
         require(discovery.get("issuer") == self.issuer, "OIDC discovery issuer mismatch")
         endpoints = {
             "authorization_endpoint": "/auth",
@@ -282,8 +295,8 @@ class Rehearsal:
             require(discovery.get(field) == self.issuer + prefix + path, f"Unexpected discovery {field}")
         require("S256" in discovery.get("code_challenge_methods_supported", []), "S256 not advertised")
         require("RS256" in discovery.get("id_token_signing_alg_values_supported", []), "RS256 not advertised")
+        self.jwks = wait_for_json(self.http, discovery["jwks_uri"], deadline, "JWKS retrieval")
         self.discovery = discovery
-        self.jwks = expect(request(self.http, discovery["jwks_uri"]), 200, "JWKS retrieval").json()
 
     def provision(self):
         admin_token = expect(request(
