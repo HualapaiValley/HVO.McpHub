@@ -6,6 +6,7 @@ This file follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Beta 1 AMD64 and ARM64 Docker packaging, hardened Compose defaults, a native `--healthcheck` probe, and a container security rehearsal.
 - Phase 1 Slice 3 Blue Iris provider with scoped camera discovery, JPEG snapshots, alerts, and ownership-checked alert images.
 - Phase 1 Slice 2 Weather provider with scoped current conditions, highs and lows, and hourly weather tools.
 - Provider readiness and registration reporting on the private health and diagnostics endpoints.

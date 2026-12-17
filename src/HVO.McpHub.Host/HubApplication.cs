@@ -198,8 +198,10 @@ internal sealed class DiagnosticsApiKey
 
 internal sealed class ListenerOptions
 {
+    public const int DefaultPrivatePort = 8080;
+
     public string BindAddress { get; set; } = IPAddress.Loopback.ToString();
-    public int PrivatePort { get; set; } = 8080;
+    public int PrivatePort { get; set; } = DefaultPrivatePort;
     public int PublicPort { get; set; } = 8443;
 
     public bool IsValid() =>
