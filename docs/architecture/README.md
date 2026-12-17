@@ -1,7 +1,5 @@
 # Architecture
 
-The planned Hub hosts a Streamable HTTP MCP endpoint backed by Keycloak OAuth 2.1. Provider modules declare their required scopes. Dynamic client registration uses the canonical allowlist, and roof control and urgent notification scopes require separate privileged assignment.
+The Hub serves Streamable HTTP MCP backed by Keycloak OAuth 2.1. Tools declare their required scopes, which the Hub enforces before invoking them. The private Kestrel listener serves operational endpoints, and public ingress routes only to the MCP and protected resource metadata endpoints. Keycloak administration stays private. See the [Phase 1 Keycloak contract](keycloak-phase1-contract.md) for routes, client registration, and secret configuration.
 
-The planned Alexa relay forwards Alexa traffic to `HVO.Gateway.Alexa`, which is a separate entry point from MCP. Public ingress must route only approved endpoints. The private Kestrel listener serves operational endpoints and keeps internal LAN APIs outside public ingress. Keycloak administration stays private.
-
-The baseline host serves liveness and readiness checks for local development and in-process testing. Production listener configuration, OAuth, MCP transport, and the Alexa gateway are planned follow-up work.
+The planned Alexa relay forwards traffic to `HVO.Gateway.Alexa`, a separate entry point from MCP.
