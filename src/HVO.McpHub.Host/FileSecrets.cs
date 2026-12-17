@@ -9,11 +9,22 @@ internal static class FileSecrets
         IReadOnlyDictionary<string, string>? fileSettings = null)
     {
         const string suffix = "_FILE";
-        var files = (environment ?? Environment.GetEnvironmentVariables()).Cast<DictionaryEntry>()
+        var mappedStems = new HashSet<string>(fileSettings?.Values ?? [], StringComparer.OrdinalIgnoreCase);
+        var files = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var overrides = (environment ?? Environment.GetEnvironmentVariables()).Cast<DictionaryEntry>()
             .Where(entry => ((string)entry.Key).EndsWith(suffix, StringComparison.Ordinal))
             .Select(entry => (Stem: ((string)entry.Key)[..^suffix.Length], Path: (string)entry.Value!))
-            .Where(entry => entry.Stem.Contains("__", StringComparison.Ordinal))
-            .ToDictionary(entry => entry.Stem, entry => entry.Path);
+            .Where(entry => entry.Stem.Contains("__", StringComparison.Ordinal));
+
+        foreach (var (stem, path) in overrides)
+        {
+            // Mapped file settings also accept the environment section spelling __FILE.
+            var key = stem.EndsWith('_') && mappedStems.Contains(stem[..^1]) ? stem[..^1] : stem;
+            if (!files.TryAdd(key, path))
+            {
+                throw new InvalidOperationException("File secret overrides contain duplicate configuration keys.");
+            }
+        }
 
         foreach (var (setting, stem) in fileSettings ?? new Dictionary<string, string>())
         {

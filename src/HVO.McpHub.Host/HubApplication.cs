@@ -2,6 +2,7 @@ using System.Net;
 using System.Security.Cryptography;
 using System.Text;
 using HVO.McpHub.Abstractions;
+using HVO.McpHub.Provider.Cameras;
 using HVO.McpHub.Provider.Weather;
 using Microsoft.Extensions.Diagnostics.HealthChecks;
 using Microsoft.Extensions.Options;
@@ -21,7 +22,9 @@ internal static class HubApplication
     {
         builder.Configuration.AddFileSecrets(fileSettings: new Dictionary<string, string>
         {
-            [WeatherProviderOptions.SectionName + ":ApiKeyFile"] = "Providers__Weather__ApiKey"
+            [WeatherProviderOptions.SectionName + ":ApiKeyFile"] = "Providers__Weather__ApiKey",
+            [CamerasProviderOptions.SectionName + ":UsernameFile"] = "Providers__Cameras__Username",
+            [CamerasProviderOptions.SectionName + ":PasswordFile"] = "Providers__Cameras__Password"
         });
         builder.Logging.UseRedactedConsole();
 
@@ -51,7 +54,9 @@ internal static class HubApplication
         builder.Services.AddHttpContextAccessor();
         builder.Services.AddSingleton(services =>
             new DiagnosticsApiKey(services.GetRequiredService<IConfiguration>()["Diagnostics:ApiKey"]));
-        WeatherProviderModule.Register(builder.Services.AddHubTools());
+        var mcp = builder.Services.AddHubTools();
+        WeatherProviderModule.Register(mcp);
+        CamerasProviderModule.Register(mcp);
         builder.Services.AddHubHealth();
 
         var app = builder.Build();

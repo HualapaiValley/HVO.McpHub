@@ -6,6 +6,7 @@
     <PackageReference Include="Microsoft.AspNetCore.Authentication.JwtBearer" />
     <PackageReference Include="ModelContextProtocol.AspNetCore" />
     <ProjectReference Include="../HVO.McpHub.Abstractions/HVO.McpHub.Abstractions.csproj" />
+    <ProjectReference Include="../HVO.McpHub.Provider.Cameras/HVO.McpHub.Provider.Cameras.csproj" />
     <ProjectReference Include="../HVO.McpHub.Provider.Weather/HVO.McpHub.Provider.Weather.csproj" />
   </ItemGroup>
   <ItemGroup>

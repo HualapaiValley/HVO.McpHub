@@ -11,7 +11,8 @@ internal sealed partial class SensitiveLogValues(DiagnosticsApiKey diagnostics, 
 
     private static readonly HashSet<string> SensitiveNames = new(StringComparer.OrdinalIgnoreCase)
     {
-        "authorization", "apikey", "clientsecret", "password", "bearer", "token", "accesstoken", "refreshtoken"
+        "authorization", "apikey", "clientsecret", "username", "password", "bearer", "token", "accesstoken",
+        "refreshtoken", "session", "sessionid", "license", "usernamefile", "passwordfile"
     };
 
     public static string Identifier(string? value) => value switch
@@ -89,7 +90,7 @@ internal sealed partial class SensitiveLogValues(DiagnosticsApiKey diagnostics, 
     [GeneratedRegex(@"[:./_-]+", RegexOptions.CultureInvariant)]
     private static partial Regex PropertySeparator();
 
-    [GeneratedRegex("""((?:authorization|x[-_]?api[-_]?key|api[-_]?key|client[-_]?secret|password|access[-_]?token|refresh[-_]?token|token)["']?\s*[:=]\s*)(?:(?:Bearer|Basic)\s+)?(?:\[REDACTED\]|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s&,;\]}]+)""",
+    [GeneratedRegex("""((?:authorization|x[-_]?api[-_]?key|api[-_]?key|client[-_]?secret|user[-_]?name(?:[-_]?file)?|password(?:[-_]?file)?|session(?:[-_]?id)?|license|access[-_]?token|refresh[-_]?token|token)["']?\s*[:=]\s*)(?:(?:Bearer|Basic)\s+)?(?:\[REDACTED\]|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s&,;\]}]+)""",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.NonBacktracking)]
     private static partial Regex LabeledSecret();
 

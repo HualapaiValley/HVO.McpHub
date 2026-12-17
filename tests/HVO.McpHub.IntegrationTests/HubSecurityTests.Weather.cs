@@ -31,7 +31,7 @@ public sealed partial class HubSecurityTests
     {
         var key = keySource == "omitted" ? null : Convert.ToHexString(RandomNumberGenerator.GetBytes(16));
         var requests = new ConcurrentQueue<(string Path, string Query, string? Key)>();
-        await using var upstream = await StartWeatherUpstream(async context =>
+        await using var upstream = await StartLoopbackUpstream(async context =>
         {
             requests.Enqueue((context.Request.Path.Value!, context.Request.QueryString.Value!,
                 context.Request.Headers["X-Api-Key"].FirstOrDefault()));
@@ -99,18 +99,18 @@ public sealed partial class HubSecurityTests
         Assert.False(hourlyParameters.TryGetProperty("client", out _));
         Assert.Empty(requests);
 
-        var current = SuccessfulWeather(await CallWeather(client, token, CurrentTool));
+        var current = SuccessfulWeather(await CallTool(client, token, CurrentTool));
         Assert.Equal(30.03m, current.GetProperty("current").GetProperty("barometer").GetDecimal());
         Assert.Equal(JsonValueKind.Null, current.GetProperty("current").GetProperty("outsideTemperature").ValueKind);
         Assert.Equal(JsonValueKind.Null, current.GetProperty("current").GetProperty("windSpeed").ValueKind);
         Assert.Equal(DateTimeOffset.Parse("2026-01-02T03:04:05Z"),
             current.GetProperty("observation").GetProperty("recordDateTime").GetDateTimeOffset());
         Assert.Equal(30.05m, current.GetProperty("todaysExtremes").GetProperty("barometer").GetProperty("high").GetDecimal());
-        var highsLows = SuccessfulWeather(await CallWeather(client, token, HighsLowsTool,
+        var highsLows = SuccessfulWeather(await CallTool(client, token, HighsLowsTool,
             new { start = "2026-01-02T08:30:00+05:30", end = "2026-01-03T03:00:00Z" }));
         Assert.Equal(30.05m, highsLows.GetProperty("data").GetProperty("barometerHigh").GetDecimal());
         Assert.Equal(JsonValueKind.Null, highsLows.GetProperty("data").GetProperty("outsideTemperatureHigh").ValueKind);
-        var hours = SuccessfulWeather(await CallWeather(client, token, HourlyTool, new { stationId = "station+a" }));
+        var hours = SuccessfulWeather(await CallTool(client, token, HourlyTool, new { stationId = "station+a" }));
         Assert.Equal(542, hours.GetProperty("hours")[0].GetProperty("id").GetInt64());
         Assert.Equal(JsonValueKind.Null, hours.GetProperty("hours")[0].GetProperty("avgTemperatureF").ValueKind);
 
@@ -138,7 +138,7 @@ public sealed partial class HubSecurityTests
     public async Task DisabledWeatherStillRequiresScopeAndMakesNoUpstreamRequests()
     {
         var requestCount = 0;
-        await using var upstream = await StartWeatherUpstream(context =>
+        await using var upstream = await StartLoopbackUpstream(context =>
         {
             Interlocked.Increment(ref requestCount);
             context.Response.StatusCode = StatusCodes.Status500InternalServerError;
@@ -155,7 +155,7 @@ public sealed partial class HubSecurityTests
         foreach (var tool in new[] { CurrentTool, HighsLowsTool, HourlyTool })
         {
             await AssertScopeDenied(client, deniedToken, tool);
-            WeatherError(await CallWeather(client, authorizedToken, tool), "provider_disabled");
+            WeatherError(await CallTool(client, authorizedToken, tool), "provider_disabled");
         }
 
         Assert.Equal(0, Volatile.Read(ref requestCount));
@@ -167,7 +167,7 @@ public sealed partial class HubSecurityTests
         var key = Convert.ToHexString(RandomNumberGenerator.GetBytes(16));
         using var secrets = new TestDirectory("mcp-weather-errors-");
         var requests = new ConcurrentQueue<string>();
-        await using var upstream = await StartWeatherUpstream(async context =>
+        await using var upstream = await StartLoopbackUpstream(async context =>
         {
             requests.Enqueue(context.Request.Path.Value!);
             switch (context.Request.Path.Value)
@@ -205,16 +205,16 @@ public sealed partial class HubSecurityTests
         var logs = CaptureLogs(app.Services);
         using var client = new HttpClient { BaseAddress = ListenerUrls(app).Public };
         var token = keycloak.CreateToken();
-        WeatherError(await CallWeather(client, token, CurrentTool), "upstream_error", key);
-        WeatherError(await CallWeather(client, token, HighsLowsTool), "not_found", key);
-        WeatherError(await CallWeather(client, token, HourlyTool, new { stationId = "invalid" }), "invalid_request", key);
-        WeatherError(await CallWeather(client, token, HourlyTool, new { stationId = "timeout" }), "upstream_timeout", key);
-        Assert.Empty(SuccessfulWeather(await CallWeather(client, token, HourlyTool)).GetProperty("hours").EnumerateArray());
+        WeatherError(await CallTool(client, token, CurrentTool), "upstream_error", key);
+        WeatherError(await CallTool(client, token, HighsLowsTool), "not_found", key);
+        WeatherError(await CallTool(client, token, HourlyTool, new { stationId = "invalid" }), "invalid_request", key);
+        WeatherError(await CallTool(client, token, HourlyTool, new { stationId = "timeout" }), "upstream_timeout", key);
+        Assert.Empty(SuccessfulWeather(await CallTool(client, token, HourlyTool)).GetProperty("hours").EnumerateArray());
         Assert.Equal(5, requests.Count);
-        WeatherError(await CallWeather(client, token, HourlyTool, new { limit = 169 }), "invalid_request", key);
+        WeatherError(await CallTool(client, token, HourlyTool, new { limit = 169 }), "invalid_request", key);
         Assert.Equal(5, requests.Count);
         await upstream.StopAsync();
-        WeatherError(await CallWeather(client, token, CurrentTool), "upstream_unavailable", key);
+        WeatherError(await CallTool(client, token, CurrentTool), "upstream_unavailable", key);
         AssertNoValues(logs.Lines, key, token);
         Assert.Contains(logs.Lines.Select(line => JsonSerializer.Deserialize<JsonElement>(line)),
             entry => entry.GetProperty("eventId").GetInt32() == ToolAuthorization.OutcomeEvent.Id &&
@@ -227,7 +227,7 @@ public sealed partial class HubSecurityTests
         var downstreamKey = Convert.ToHexString(RandomNumberGenerator.GetBytes(16));
         var diagnosticsKey = Convert.ToHexString(RandomNumberGenerator.GetBytes(16));
         var probeCount = 0;
-        await using var upstream = await StartWeatherUpstream(context =>
+        await using var upstream = await StartLoopbackUpstream(context =>
         {
             Interlocked.Increment(ref probeCount);
             Assert.Equal(CurrentWeatherPath, context.Request.Path);
@@ -288,7 +288,8 @@ public sealed partial class HubSecurityTests
         Assert.Equal(HttpStatusCode.OK, diagnostics.StatusCode);
         Assert.True(diagnostics.Headers.CacheControl!.NoStore);
         var body = await diagnostics.Content.ReadFromJsonAsync<JsonElement>();
-        var provider = Assert.Single(body.GetProperty("providers").EnumerateArray());
+        var provider = Assert.Single(body.GetProperty("providers").EnumerateArray(),
+            entry => entry.GetProperty("enabled").GetBoolean());
         Assert.Equal("Weather", provider.GetProperty("name").GetString());
         Assert.True(provider.GetProperty("enabled").GetBoolean());
         Assert.True(provider.GetProperty("hasApiKey").GetBoolean());
@@ -303,13 +304,13 @@ public sealed partial class HubSecurityTests
     {
         var key = Convert.ToHexString(RandomNumberGenerator.GetBytes(16));
         var redirectedRequests = 0;
-        await using var redirectTarget = await StartWeatherUpstream(context =>
+        await using var redirectTarget = await StartLoopbackUpstream(context =>
         {
             Interlocked.Increment(ref redirectedRequests);
             context.Response.StatusCode = StatusCodes.Status204NoContent;
             return Task.CompletedTask;
         });
-        await using var upstream = await StartWeatherUpstream(context =>
+        await using var upstream = await StartLoopbackUpstream(context =>
         {
             context.Response.Redirect(redirectTarget.Urls.Single());
             return Task.CompletedTask;
@@ -322,7 +323,7 @@ public sealed partial class HubSecurityTests
         });
         await app.StartAsync();
         using var client = new HttpClient { BaseAddress = ListenerUrls(app).Public };
-        WeatherError(await CallWeather(client, keycloak.CreateToken(), CurrentTool), "upstream_error", key);
+        WeatherError(await CallTool(client, keycloak.CreateToken(), CurrentTool), "upstream_error", key);
         Assert.Equal(0, Volatile.Read(ref redirectedRequests));
     }
 
@@ -345,7 +346,7 @@ public sealed partial class HubSecurityTests
         builder.Configuration["Providers:Weather:BaseUrl"] = upstream.Urls.Single();
     }
 
-    private static async Task<WebApplication> StartWeatherUpstream(RequestDelegate handler)
+    private static async Task<WebApplication> StartLoopbackUpstream(RequestDelegate handler)
     {
         var builder = WebApplication.CreateSlimBuilder();
         builder.Logging.ClearProviders();
@@ -356,7 +357,7 @@ public sealed partial class HubSecurityTests
         return app;
     }
 
-    private static async Task<JsonElement> CallWeather(HttpClient client, string token, string name, object? arguments = null)
+    private static async Task<JsonElement> CallTool(HttpClient client, string token, string name, object? arguments = null)
     {
         using var response = await SendMcp(client, token, "tools/call", new { name, arguments = arguments ?? new { } });
         return (await ReadRpc(response)).GetProperty("result");

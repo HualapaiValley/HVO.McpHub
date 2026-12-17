@@ -479,9 +479,17 @@
         "type": "Project",
         "dependencies": {
           "HVO.McpHub.Abstractions": "[1.0.0, )",
+          "HVO.McpHub.Provider.Cameras": "[1.0.0, )",
           "HVO.McpHub.Provider.Weather": "[1.0.0, )",
           "Microsoft.AspNetCore.Authentication.JwtBearer": "[10.0.16, )",
           "ModelContextProtocol.AspNetCore": "[2.4.1, )"
+        }
+      },
+      "hvo.mcphub.provider.cameras": {
+        "type": "Project",
+        "dependencies": {
+          "HVO.McpHub.Abstractions": "[1.0.0, )",
+          "ModelContextProtocol": "[2.4.1, )"
         }
       },
       "hvo.mcphub.provider.weather": {
