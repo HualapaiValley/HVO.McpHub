@@ -1,7 +1,9 @@
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using HVO.McpHub.Abstractions;
 using Xunit;
+using Xunit.Sdk;
 
 namespace HVO.McpHub.UnitTests;
 
@@ -83,7 +85,7 @@ public class KeycloakRehearsalTests
     }
 
     [Fact]
-    public void ServiceClientsHaveDistinctAudiencesAndOnlySafeScopes()
+    public void ServiceClientsHaveDistinctAudiencesAndOnlyReadScopes()
     {
         using var realm = ReadInfraFile("hvo-realm.json");
         var root = realm.RootElement;
@@ -99,9 +101,14 @@ public class KeycloakRehearsalTests
         Assert.Equal("true", mapper.GetProperty("config").GetProperty("access.token.claim").GetString());
 
         var clients = root.GetProperty("clients");
+        Assert.Equal(new[] {
+            "hvo-mcp-service-rehearsal", "hvo-other-service", "hvo-pkce-rehearsal",
+            Website, "hvo-wrong-audience-service"
+        }, clients.EnumerateArray().Select(client => client.GetProperty("clientId").GetString()).Order(StringComparer.Ordinal));
         var service = Find(clients, "clientId", "hvo-mcp-service-rehearsal");
         var other = Find(clients, "clientId", "hvo-other-service");
-        foreach (var client in new[] { service, other })
+        var wrongAudience = Find(clients, "clientId", "hvo-wrong-audience-service");
+        foreach (var client in new[] { service, other, wrongAudience })
         {
             Assert.False(client.GetProperty("publicClient").GetBoolean());
             Assert.False(client.GetProperty("standardFlowEnabled").GetBoolean());
@@ -111,10 +118,26 @@ public class KeycloakRehearsalTests
         }
 
         Assert.Equal(new[] { "basic", AudienceScope }, Strings(service, "defaultClientScopes"));
-        Assert.Equal(HvoScopes.DcrAllowedScopes.Order(StringComparer.Ordinal), Strings(service, "optionalClientScopes").Order(StringComparer.Ordinal));
-        Assert.Equal("basic", Assert.Single(Strings(other, "defaultClientScopes")));
-        Assert.Empty(Strings(other, "optionalClientScopes"));
+        var readOnlyScopes = new[] {
+            HvoScopes.CamerasRead, HvoScopes.PowerRead, HvoScopes.RoofRead, HvoScopes.SkyRead, HvoScopes.WeatherRead
+        };
+        var serviceOptionalScopes = Strings(service, "optionalClientScopes").Order(StringComparer.Ordinal).ToArray();
+        Assert.Equal(readOnlyScopes, serviceOptionalScopes);
+        Assert.DoesNotContain(HvoScopes.NotifySend, serviceOptionalScopes);
+        Assert.DoesNotContain(HvoScopes.NotifyUrgent, serviceOptionalScopes);
+        Assert.DoesNotContain(HvoScopes.RoofControl, serviceOptionalScopes);
+        foreach (var negativeClient in new[] { other, wrongAudience })
+        {
+            Assert.Equal("basic", Assert.Single(Strings(negativeClient, "defaultClientScopes")));
+            Assert.Empty(Strings(negativeClient, "optionalClientScopes"));
+        }
         Assert.False(other.TryGetProperty("protocolMappers", out _));
+        var wrongMapper = Assert.Single(wrongAudience.GetProperty("protocolMappers").EnumerateArray());
+        Assert.Equal("oidc-audience-mapper", wrongMapper.GetProperty("protocolMapper").GetString());
+        var wrongConfig = wrongMapper.GetProperty("config");
+        Assert.Equal("https://other.example.invalid/api", wrongConfig.GetProperty("included.custom.audience").GetString());
+        Assert.Equal("true", wrongConfig.GetProperty("access.token.claim").GetString());
+        Assert.False(wrongConfig.TryGetProperty("included.client.audience", out _));
 
         Assert.All(clients.EnumerateArray(), client =>
         {
@@ -180,29 +203,86 @@ public class KeycloakRehearsalTests
     public void ComposeCredentialsMustBeSuppliedAtRuntime()
     {
         using var compose = ReadInfraFile("rehearsal", "compose.yaml");
-        var services = compose.RootElement.GetProperty("services");
-        var database = services.GetProperty("postgres").GetProperty("environment");
-        var keycloak = services.GetProperty("keycloak").GetProperty("environment");
+        ValidateComposeAuthentication(compose.RootElement);
+    }
 
-        var required = new (JsonElement Environment, string Name, string Variable)[]
+    [Fact]
+    public void ComposeValidatorRejectsAKeycloakPasswordCommandFlag()
+    {
+        using var compose = ReadInfraFile("rehearsal", "compose.yaml");
+        var mutated = JsonNode.Parse(compose.RootElement.GetRawText())!;
+        mutated["services"]!["keycloak"]!["command"]!.AsArray().Add("--db-password=synthetic-fixture");
+        using var fixture = JsonDocument.Parse(mutated.ToJsonString());
+
+        var error = Assert.Throws<TrueException>(() => ValidateComposeAuthentication(fixture.RootElement));
+        Assert.Contains("Unexpected Keycloak command", error.Message);
+    }
+
+    [Fact]
+    public void ComposeValidatorRejectsPostgresTrustAuthentication()
+    {
+        using var compose = ReadInfraFile("rehearsal", "compose.yaml");
+        var mutated = JsonNode.Parse(compose.RootElement.GetRawText())!;
+        mutated["services"]!["postgres"]!["environment"]!["POSTGRES_HOST_AUTH_METHOD"] = "trust";
+        using var fixture = JsonDocument.Parse(mutated.ToJsonString());
+
+        var error = Assert.Throws<TrueException>(() => ValidateComposeAuthentication(fixture.RootElement));
+        Assert.Contains("Unexpected postgres environment keys", error.Message);
+    }
+
+    private static void ValidateComposeAuthentication(JsonElement compose)
+    {
+        var services = compose.GetProperty("services");
+        var database = services.GetProperty("postgres");
+        var keycloak = services.GetProperty("keycloak");
+        Assert.True(Strings(keycloak, "command").SequenceEqual(["start-dev", "--import-realm"], StringComparer.Ordinal),
+            "Unexpected Keycloak command.");
+        Assert.False(database.TryGetProperty("command", out _));
+        Assert.True(Strings(database.GetProperty("healthcheck"), "test").SequenceEqual(
+            ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""], StringComparer.Ordinal),
+            "Unexpected PostgreSQL healthcheck command.");
+
+        var databaseEnvironment = new Dictionary<string, string>
         {
-            (database, "POSTGRES_USER", "REHEARSAL_DB_USER"),
-            (database, "POSTGRES_PASSWORD", "REHEARSAL_DB_PASSWORD"),
-            (keycloak, "KC_DB_USERNAME", "REHEARSAL_DB_USER"),
-            (keycloak, "KC_DB_PASSWORD", "REHEARSAL_DB_PASSWORD"),
-            (keycloak, "KC_BOOTSTRAP_ADMIN_USERNAME", "REHEARSAL_ADMIN_USER"),
-            (keycloak, "KC_BOOTSTRAP_ADMIN_PASSWORD", "REHEARSAL_ADMIN_PASSWORD"),
+            ["POSTGRES_DB"] = "keycloak",
+            ["POSTGRES_USER"] = "${REHEARSAL_DB_USER:?Generate a rehearsal database user}",
+            ["POSTGRES_PASSWORD"] = "${REHEARSAL_DB_PASSWORD:?Generate a rehearsal database password}",
         };
-        foreach (var (environment, name, variable) in required)
+        var keycloakEnvironment = new Dictionary<string, string>
         {
-            Assert.Matches(@"\A\$\{" + variable + @":\?[^}]*\}\z", environment.GetProperty(name).GetString());
-        }
-
+            ["KC_DB"] = "postgres",
+            ["KC_DB_URL"] = "jdbc:postgresql://postgres:5432/keycloak",
+            ["KC_DB_USERNAME"] = databaseEnvironment["POSTGRES_USER"],
+            ["KC_DB_PASSWORD"] = databaseEnvironment["POSTGRES_PASSWORD"],
+            ["KC_BOOTSTRAP_ADMIN_USERNAME"] = "${REHEARSAL_ADMIN_USER:?Generate a rehearsal administrator}",
+            ["KC_BOOTSTRAP_ADMIN_PASSWORD"] = "${REHEARSAL_ADMIN_PASSWORD:?Generate a rehearsal administrator password}",
+            ["KC_HOSTNAME"] = "http://127.0.0.1:${KC_HTTP_PORT:-18085}",
+            ["KC_HEALTH_ENABLED"] = "true",
+            ["KC_METRICS_ENABLED"] = "true",
+            ["KC_HTTP_MANAGEMENT_HEALTH_ENABLED"] = "true",
+            ["KC_PROXY_HEADERS"] = "xforwarded",
+        };
+        ValidateEnvironment(database.GetProperty("environment"), databaseEnvironment, "postgres");
+        ValidateEnvironment(keycloak.GetProperty("environment"), keycloakEnvironment, "keycloak");
         Assert.Equal(
-            required.Select(binding => binding.Name).Order(StringComparer.Ordinal),
-            PropertyNames(compose.RootElement).Where(IsCredentialField).Order(StringComparer.Ordinal));
-        Assert.Equal("jdbc:postgresql://postgres:5432/keycloak", keycloak.GetProperty("KC_DB_URL").GetString());
-        Assert.All(services.EnumerateObject(), service => Assert.False(service.Value.TryGetProperty("env_file", out _)));
+            databaseEnvironment.Keys.Concat(keycloakEnvironment.Keys).Where(IsCredentialField).Order(StringComparer.Ordinal),
+            PropertyNames(compose).Where(IsCredentialField).Order(StringComparer.Ordinal));
+        Assert.All(services.EnumerateObject(), service =>
+        {
+            Assert.False(service.Value.TryGetProperty("env_file", out _));
+            Assert.False(service.Value.TryGetProperty("entrypoint", out _));
+        });
+    }
+
+    private static void ValidateEnvironment(JsonElement environment, Dictionary<string, string> expected, string service)
+    {
+        var keys = environment.EnumerateObject().Select(property => property.Name).Order(StringComparer.Ordinal);
+        Assert.True(keys.SequenceEqual(expected.Keys.Order(StringComparer.Ordinal), StringComparer.Ordinal),
+            $"Unexpected {service} environment keys.");
+        foreach (var (name, value) in expected)
+        {
+            Assert.True(environment.GetProperty(name).GetString() == value, $"Unexpected {service} value for {name}.");
+        }
     }
 
     private static JsonDocument ReadInfraFile(params string[] path)

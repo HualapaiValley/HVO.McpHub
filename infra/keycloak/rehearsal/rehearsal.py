@@ -25,6 +25,7 @@ from urllib.request import build_opener, HTTPCookieProcessor, HTTPRedirectHandle
 
 DIRECTORY = Path(__file__).resolve().parent
 AUDIENCE = "https://mcp.hualapaivalleyobservatory.org/mcp"
+WRONG_AUDIENCE = "https://other.example.invalid/api"
 WEBSITE = "hvo-website"
 WEBSITE_CALLBACK = "http://127.0.0.1:18080/signin-oidc"
 LOGOUT_CALLBACK = "http://127.0.0.1:18080/signout-callback-oidc"
@@ -32,11 +33,12 @@ PKCE_CLIENT = "hvo-pkce-rehearsal"
 PKCE_CALLBACK = "http://127.0.0.1:18081/callback"
 MCP_SERVICE = "hvo-mcp-service-rehearsal"
 OTHER_SERVICE = "hvo-other-service"
-SAFE_SCOPES = {
+WRONG_AUDIENCE_SERVICE = "hvo-wrong-audience-service"
+READ_SCOPES = {
     "hvo:weather:read", "hvo:power:read", "hvo:sky:read", "hvo:cameras:read",
-    "hvo:notify:send", "hvo:roof:read",
+    "hvo:roof:read",
 }
-PRIVILEGED_SCOPES = {"hvo:roof:control", "hvo:notify:urgent"}
+WRITE_SCOPES = {"hvo:notify:send", "hvo:notify:urgent", "hvo:roof:control"}
 
 
 class RehearsalError(Exception):
@@ -89,11 +91,13 @@ def browser():
 
 
 class LoginForm(HTMLParser):
+    found = False
     action = None
 
     def handle_starttag(self, tag, attrs):
         fields = dict(attrs)
         if tag == "form" and fields.get("id") == "kc-form-login":
+            self.found = True
             self.action = fields.get("action")
 
 
@@ -178,6 +182,13 @@ def rsa_public_key(jwk):
     return der(0x30, algorithm + der(0x03, b"\0" + rsa_key))
 
 
+def token_audiences(claims):
+    audiences = claims.get("aud")
+    if isinstance(audiences, str):
+        return [audiences]
+    return audiences if isinstance(audiences, list) else []
+
+
 def validate_jwt(token, issuer, jwks, client, *, audience=None):
     segments = token.split(".")
     require(len(segments) == 3, "JWT must have three segments")
@@ -209,17 +220,13 @@ def validate_jwt(token, issuer, jwks, client, *, audience=None):
     require(type(claims.get("exp")) is int and claims["exp"] > now, "JWT is expired or missing exp")
     require(type(claims.get("iat")) is int and claims["iat"] <= now + 5, "Invalid JWT issued-at time")
     require(type(claims.get("nbf", 0)) is int and claims.get("nbf", 0) <= now, "JWT is not active")
-    if audience is not None:
-        audiences = claims.get("aud", [])
-        if isinstance(audiences, str):
-            audiences = [audiences]
-        if not isinstance(audiences, list) or audience not in audiences:
-            raise AudienceMismatch("JWT did not contain the required audience")
+    if audience is not None and audience not in token_audiences(claims):
+        raise AudienceMismatch("JWT did not contain the required audience")
     return claims
 
 
 class Rehearsal:
-    def __init__(self, directory, http_port, management_port):
+    def __init__(self, directory, http_port, management_port, *, firewall_verified=False):
         self.directory = directory
         self.project = "hvo-rehearsal-" + secrets.token_hex(6)
         # Pin the CLI endpoint to the local Docker CE socket even if a remote context is selected.
@@ -233,6 +240,7 @@ class Rehearsal:
         self.user = "synthetic_" + secrets.token_hex(8)
         self.user_password = secrets.token_urlsafe(32)
         self.management_port = management_port
+        self.firewall_verified = firewall_verified
         self.origin = f"http://127.0.0.1:{http_port}"
         self.issuer = self.origin + "/realms/hvo"
         self.http = browser()
@@ -261,6 +269,13 @@ class Rehearsal:
         )
 
     def startup(self):
+        if not self.firewall_verified:
+            version = command(
+                [*self.docker, "version", "--format={{.Server.Version}}"], "Docker Engine version check",
+            ).decode().strip()
+            major = version.partition(".")[0]
+            require(major.isdecimal() and int(major) >= 28,
+                    "Loopback isolation requires Docker Engine 28+ or an independently verified inbound firewall")
         self.compose("config", "--quiet")
         self.compose("pull", timeout=600)
         services = json.loads(self.compose("config", "--format", "json"))["services"]
@@ -332,7 +347,7 @@ class Rehearsal:
         require(re.fullmatch(r"[A-Za-z0-9-]+", user_id), "Invalid synthetic user ID")
         self.user_id = user_id
 
-        for client in (WEBSITE, MCP_SERVICE, OTHER_SERVICE):
+        for client in (WEBSITE, MCP_SERVICE, OTHER_SERVICE, WRONG_AUDIENCE_SERVICE):
             matches = admin_request("/clients?" + urlencode({"clientId": client}), 200).json()
             require(len(matches) == 1 and matches[0]["clientId"] == client, "Pre-registered client missing")
             client_id = matches[0]["id"]
@@ -345,11 +360,14 @@ class Rehearsal:
                 role = admin_request(path + "/roles/Admin", 200).json()
                 admin_request(f"/users/{user_id}/role-mappings/clients/{client_id}", 204, document=[role])
 
-    def authorization(self, client, callback, challenge, state, nonce):
-        return self.discovery["authorization_endpoint"] + "?" + urlencode({
+    def authorization(self, client, callback, challenge, state, nonce, *, challenge_method="S256"):
+        query = {
             "client_id": client, "redirect_uri": callback, "scope": "openid", "response_type": "code",
-            "state": state, "nonce": nonce, "code_challenge": challenge, "code_challenge_method": "S256",
-        })
+            "state": state, "nonce": nonce,
+        }
+        if challenge is not None:
+            query.update(code_challenge=challenge, code_challenge_method=challenge_method)
+        return self.discovery["authorization_endpoint"] + "?" + urlencode(query)
 
     def callback(self, response, callback):
         require(response.status in {302, 303} and response.location, "Expected a callback redirect")
@@ -413,8 +431,28 @@ class Rehearsal:
     def validate(self, token, client, audience=None):
         return validate_jwt(token, self.issuer, self.jwks, client, audience=audience)
 
+    def verify_pkce_enforced(self, client, callback):
+        for challenge, method, description in (
+            (None, "S256", "missing challenge"),
+            (secrets.token_urlsafe(48), "plain", "plain challenge"),
+        ):
+            state = secrets.token_urlsafe(24)
+            url = self.authorization(client, callback, challenge, state, secrets.token_urlsafe(24),
+                                     challenge_method=method)
+            response = request(browser(), url)
+            form = LoginForm()
+            form.feed(response.body.decode("utf-8", errors="replace"))
+            require(not form.found, f"{client} showed a login form with {description}")
+            if response.status == 400:
+                continue
+            query = self.callback(response, callback)
+            require(query.get("error") == ["invalid_request"] and query.get("state") == [state]
+                    and "code" not in query, f"{client} failed to reject {description}")
+
     def pkce(self):
         self.provision()
+        self.verify_pkce_enforced(PKCE_CLIENT, PKCE_CALLBACK)
+        self.verify_pkce_enforced(WEBSITE, WEBSITE_CALLBACK)
         for negative in ("missing", "wrong"):
             # Each exchange gets its own code because a failure can consume it.
             self.login(PKCE_CLIENT, PKCE_CALLBACK, negative=negative)
@@ -441,30 +479,36 @@ class Rehearsal:
                 "Website logout callback did not preserve state")
 
     def service(self):
-        response = self.token_request(MCP_SERVICE, "client_credentials", scope=" ".join(sorted(SAFE_SCOPES)))
+        response = self.token_request(MCP_SERVICE, "client_credentials", scope=" ".join(sorted(READ_SCOPES)))
         token = expect(response, 200, "MCP service token").json()["access_token"]
         claims = self.validate(token, MCP_SERVICE, AUDIENCE)
-        require(set(claims.get("scope", "").split()) == SAFE_SCOPES, "MCP token scope set differs from the allowlist")
+        require(set(claims.get("scope", "").split()) == READ_SCOPES, "MCP token scope set differs from the read allowlist")
         return claims["sub"]
 
     def scoped_tokens(self):
         self.service_subject = self.service()
-        for scope in sorted(PRIVILEGED_SCOPES):
+        for scope in sorted(WRITE_SCOPES):
             response = self.token_request(MCP_SERVICE, "client_credentials", scope=scope)
             if response.status == 400:
                 require(response.json().get("error") == "invalid_scope", f"Unexpected error requesting {scope}")
             else:
                 token = expect(response, 200, f"Service token requesting {scope}").json()["access_token"]
                 claims = self.validate(token, MCP_SERVICE, AUDIENCE)
-                require(not PRIVILEGED_SCOPES.intersection(claims.get("scope", "").split()),
-                        "MCP service was granted a privileged scope")
-        other = expect(self.token_request(OTHER_SERVICE, "client_credentials"), 200, "Other service token")
-        try:
-            self.validate(other.json()["access_token"], OTHER_SERVICE, AUDIENCE)
-        except AudienceMismatch:
-            pass
-        else:
-            raise RehearsalError("MCP validator accepted a token with the wrong audience")
+                require(not WRITE_SCOPES.intersection(claims.get("scope", "").split()),
+                        "MCP service was granted a write scope")
+        for client in (OTHER_SERVICE, WRONG_AUDIENCE_SERVICE):
+            response = expect(self.token_request(client, "client_credentials"), 200, f"{client} token")
+            token = response.json()["access_token"]
+            claims = self.validate(token, client)
+            if client == OTHER_SERVICE:
+                require("aud" not in claims, f"{client} token unexpectedly contained an audience")
+            else:
+                require(token_audiences(claims) == [WRONG_AUDIENCE], f"{client} token lacked its distinct audience")
+            try:
+                self.validate(token, client, AUDIENCE)
+            except AudienceMismatch:
+                continue
+            raise RehearsalError(f"MCP validator accepted a token from {client}")
 
         response = request(self.http, self.discovery["registration_endpoint"], document={
             "client_name": "anonymous-rehearsal-attempt",
@@ -525,6 +569,8 @@ def main():
     parser.add_argument("--keep", action="store_true", help="Keep the rehearsal stack and its private .env")
     parser.add_argument("--http-port", type=port_number, default=18085)
     parser.add_argument("--management-port", type=port_number, default=19000)
+    parser.add_argument("--firewall-verified", action="store_true",
+                        help="Confirm independent inbound firewall isolation before using an older Docker Engine")
     args = parser.parse_args()
     if args.http_port == args.management_port or {args.http_port, args.management_port} & {18080, 18081}:
         parser.error("use distinct stack ports that do not overlap with the callback ports")
@@ -539,7 +585,7 @@ def main():
     success = False
     gates = [
         ("startup and discovery", Rehearsal.startup),
-        ("S256 user login and negative verifiers", Rehearsal.pkce),
+        ("S256 authorization enforcement, user login and negative verifiers", Rehearsal.pkce),
         ("website callback, flat roles and RP logout", Rehearsal.website),
         ("service scopes, audience rejection and anonymous DCR", Rehearsal.scoped_tokens),
         ("PostgreSQL backup, recreate and restore", Rehearsal.backup_restore),
@@ -547,7 +593,7 @@ def main():
     statuses = ["SKIP"] * len(gates)
     active = None
     try:
-        rehearsal = Rehearsal(runtime, args.http_port, args.management_port)
+        rehearsal = Rehearsal(runtime, args.http_port, args.management_port, firewall_verified=args.firewall_verified)
         for index, (name, gate) in enumerate(gates):
             active = index
             print(f"RUN {index + 1} {name}", flush=True)

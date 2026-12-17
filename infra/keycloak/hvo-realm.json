@@ -177,7 +177,6 @@
         "hvo:power:read",
         "hvo:sky:read",
         "hvo:cameras:read",
-        "hvo:notify:send",
         "hvo:roof:read"
       ]
     },
@@ -202,6 +201,37 @@
         "basic"
       ],
       "optionalClientScopes": []
+    },
+    {
+      "clientId": "hvo-wrong-audience-service",
+      "enabled": true,
+      "protocol": "openid-connect",
+      "publicClient": false,
+      "clientAuthenticatorType": "client-secret",
+      "standardFlowEnabled": false,
+      "implicitFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "serviceAccountsEnabled": true,
+      "fullScopeAllowed": false,
+      "redirectUris": [],
+      "webOrigins": [],
+      "attributes": {},
+      "defaultClientScopes": [
+        "basic"
+      ],
+      "optionalClientScopes": [],
+      "protocolMappers": [
+        {
+          "name": "Rehearsal non-MCP audience",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-audience-mapper",
+          "config": {
+            "included.custom.audience": "https://other.example.invalid/api",
+            "access.token.claim": "true",
+            "id.token.claim": "false"
+          }
+        }
+      ]
     },
     {
       "clientId": "hvo-other-service",
